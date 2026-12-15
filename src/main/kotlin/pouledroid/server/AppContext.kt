@@ -31,7 +31,7 @@ fun createContext(
     stepContext: (pouledroid.domain.Device, ApkInstaller) -> StepContext = { device, installer -> StepContext(device, installer) },
 ): AppContext {
     val installer = ApkInstaller(config.stateDir)
-    val sessions = SessionManager(pool) { device -> stepContext(device, installer) }
+    val sessions = SessionManager(pool) { device -> stepContext(device, installer).restrictShell(config.allowShell) }
     val plans = TestPlanRunner(sessions, store, installer, config.runsPath)
     return AppContext(config, pool, sessions, store, installer, plans)
 }

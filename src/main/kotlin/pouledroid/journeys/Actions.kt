@@ -54,8 +54,12 @@ object Actions {
     /** The action of a step, e.g. "tap" for `{tap: OK}`, or null if there isn't exactly one. */
     fun of(step: Map<String, Any?>): Action? = step.keys.filter { it in byName }.singleOrNull()?.let { byName[it] }
 
-    /** Checks a step without running it. [number] is its 1-based position, for messages. */
-    fun validate(step: Any?, number: Int = 0) {
+    /**
+     * Checks a step without running it. [number] is its 1-based position, for messages.
+     * With [allowPlaceholders], an action argument holding a `{{placeholder}}` gets only the
+     * structural checks: its value is checked once substituted.
+     */
+    fun validate(step: Any?, number: Int = 0, allowPlaceholders: Boolean = false) {
         val where = if (number > 0) "step $number" else "step"
         if (step !is Map<*, *>) throw JourneyException("$where: must be a mapping like {tap: {text: OK}}, got ${show(step)}")
         val keys = step.keys.map { it.toString() }
@@ -63,7 +67,9 @@ object Actions {
         if (unknown.isNotEmpty()) throw JourneyException("$where: unknown key(s) $unknown; actions are ${names.sorted()}")
         val actions = keys.filter { it in byName }
         if (actions.size != 1) throw JourneyException("$where: needs exactly one action, found ${actions.ifEmpty { "none" }}")
-        byName.getValue(actions[0]).validate(step[actions[0]], where)
+        val arg = step[actions[0]]
+        if (allowPlaceholders && hasPlaceholder(arg)) return
+        byName.getValue(actions[0]).validate(arg, where)
     }
 }
 
@@ -246,12 +252,17 @@ object ScrollTo : SelectorAction(
         val finger = mapOf("down" to "up", "up" to "down", "left" to "right", "right" to "left")[direction]
             ?: throw StepFailedException("unknown scroll direction '$direction'")
         val maxSwipes = options.int("max_swipes", 10)
-        repeat(maxSwipes + 1) {
-            if (selector.find(context.nodes()) != null) return
+        val deadline = System.nanoTime() + (timeoutSeconds * 1e9).toLong()
+        if (selector.find(context.nodes()) != null) return
+        var swipes = 0
+        while (swipes < maxSwipes && System.nanoTime() < deadline) {
             context.swipe(finger)
+            swipes++
             delay(context.settleMillis)
+            if (selector.find(context.nodes()) != null) return
         }
-        throw StepFailedException("element [${selector.describe()}] not found after $maxSwipes swipes")
+        val why = if (swipes < maxSwipes) " (timed out after ${seconds(timeoutSeconds)}s)" else ""
+        throw StepFailedException("element [${selector.describe()}] not found after $swipes swipes$why")
     }
 }
 
@@ -297,12 +308,16 @@ object Install : Action("install", "install an APK: {path} (on the server) or {u
     }
 }
 
+const val SHELL_DISABLED = "shell steps are disabled on this server (allow_shell: false)"
+
 object Shell : Action("shell", "run a device shell command; fails on a non-zero exit code", 60.0) {
     override fun validate(arg: Any?, where: String) {
         if (arg !is String) throw JourneyException("$where: shell takes a command string")
     }
 
     override suspend fun run(context: StepContext, arg: Any?, timeoutSeconds: Double) {
+        // Checked here, where every live call, saved journey and test plan step ends up.
+        if (!context.allowShell) throw StepFailedException(SHELL_DISABLED)
         val result = context.device.shell(arg.toString(), timeoutSeconds)
         if (result.exitCode != 0) throw StepFailedException("exit ${result.exitCode}: ${result.output.trim().takeLast(500)}")
     }
