@@ -69,11 +69,18 @@ data class Config(
     val runsPath: Path get() = stateDir / "runs"
     val snapshotDir: Path get() = avdHome / "$avdName.avd" / "snapshots" / snapshot
 
+    /** How "auto" sizes the pool. Measured once per Config, so the server logs the numbers it used. */
+    val autoSizing: AutoSizing by lazy { autoSizing(memoryMb, ramReserveMb, cores) }
+
     /** How many emulators may run at once. */
     fun capacity(): Int {
         maxEmulators.toIntOrNull()?.let { return it.coerceIn(1, ADB_AUTODISCOVER_MAX) }
-        return autoCapacity(memoryMb, ramReserveMb, cores)
+        return autoSizing.capacity
     }
+
+    /** One line saying where [capacity] comes from, for the startup log and `doctor`. */
+    fun capacitySummary(): String =
+        if (maxEmulators.toIntOrNull() != null) "${capacity()} emulators (max_emulators = $maxEmulators)" else autoSizing.summary
 
     /** Environment variables for the SDK tools. */
     fun environment(): Map<String, String> = System.getenv() + mapOf(
@@ -173,11 +180,34 @@ data class Config(
     }
 }
 
-/** How many emulators fit on this machine. */
-fun autoCapacity(memoryMb: Int, reserveMb: Int, cores: Int): Int {
+/** The result of sizing the pool with max_emulators = "auto", with the numbers it came from. */
+data class AutoSizing(val capacity: Int, val availableMb: Long, val reserveMb: Int, val perEmulatorMb: Int, val cpuLimit: Int) {
+    val summary: String
+        get() = "auto: $capacity emulators (${gb(availableMb)} available, ${gb(reserveMb.toLong())} reserved, " +
+            "${gb(perEmulatorMb.toLong())} each" + (if (capacity == cpuLimit && capacity < byRam) "; limited by CPU" else "") + ")"
+
+    private val byRam get() = (availableMb - reserveMb) / perEmulatorMb
+
+    private fun gb(mb: Long) = String.format(java.util.Locale.ROOT, "%.1f GB", mb / 1024.0).replace(".0 GB", " GB")
+}
+
+/**
+ * How many emulators fit on this machine now: the RAM actually available (so Android Studio, a
+ * browser or an emulator already running are taken into account) minus [reserveMb], divided by what
+ * one emulator costs. Bounded by the CPU and adb's limit of 16, and never below 1.
+ */
+fun autoSizing(
+    memoryMb: Int,
+    reserveMb: Int,
+    cores: Int,
+    availableMb: Long = Platform.availableRamMb(),
+    cpuCount: Int = Platform.cpuCount,
+): AutoSizing {
     // Each emulator costs its guest RAM plus about 600 MB for the emulator process itself.
-    val byRam = ((Platform.totalRamMb() - reserveMb) / (memoryMb + 600)).toInt()
+    val perEmulatorMb = memoryMb + 600
+    val byRam = (availableMb - reserveMb) / perEmulatorMb
     // Emulators mostly wait while an agent thinks, so allow twice as many cores as we have.
-    val byCpu = maxOf(1, Platform.cpuCount * 2 / maxOf(1, cores))
-    return minOf(byRam, byCpu, ADB_AUTODISCOVER_MAX).coerceAtLeast(1)
+    val byCpu = maxOf(1, cpuCount * 2 / maxOf(1, cores))
+    val capacity = minOf(byRam, byCpu.toLong(), ADB_AUTODISCOVER_MAX.toLong()).toInt().coerceAtLeast(1)
+    return AutoSizing(capacity, availableMb, reserveMb, perEmulatorMb, byCpu)
 }

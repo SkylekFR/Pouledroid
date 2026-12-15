@@ -43,7 +43,14 @@ application {
     applicationName = "pouledroid"
     mainClass.set("pouledroid.cli.MainKt")
     // A small heap is plenty: the server only coordinates emulators and waits on adb.
-    applicationDefaultJvmArgs = listOf("-Xmx256m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Djava.awt.headless=true")
+    // --enable-native-access: Clikt's terminal library (Mordant, through JNA or the FFM API) calls native
+    // code to detect the terminal, and Java 24+ prints four "restricted method" warnings on every command
+    // without it. The flag exists since Java 17, so Java 21 accepts it too. No library we ship uses
+    // sun.misc.Unsafe, so --sun-misc-unsafe-memory-access (Java 23+ only) is not needed.
+    applicationDefaultJvmArgs = listOf(
+        "-Xmx256m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Djava.awt.headless=true",
+        "--enable-native-access=ALL-UNNAMED",
+    )
 }
 
 tasks.test {

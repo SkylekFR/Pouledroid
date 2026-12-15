@@ -143,7 +143,7 @@ if [[ ! -x $SDKMANAGER ]]; then
 fi
 
 IMAGE="system-images;android-${API};${VARIANT};${ABI}"
-say "Installing emulator, platform-tools and $IMAGE (several GB, be patient)"
+say "Installing emulator, platform-tools and $IMAGE (the system image takes about 4 GB on disk, be patient)"
 yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
 "$SDKMANAGER" --sdk_root="$SDK" --install "platform-tools" "emulator" "$IMAGE" >/dev/null
 

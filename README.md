@@ -90,7 +90,7 @@ pouledroid runs the emulators as one pool, on your machine or on a server, and *
 * **Its own AVD**, `pouledroid-base`, in `~/.pouledroid/avd`, so it never touches the AVDs Android Studio lists.
 * **Lives alongside Android Studio.** Emulator ports already used by your own emulators are skipped.
 * **Agents can use the device directly.** The lease returns the serial (for example `emulator-5556`), so an agent can also run `adb -s emulator-5556 …` or `ANDROID_SERIAL=emulator-5556 ./gradlew connectedAndroidTest` on its own device.
-* **Sized for a workstation.** With `--max auto`, it keeps 6 GB of RAM free for your IDE and browser. Set `--max 2`, for example, for a hard ceiling.
+* **Sized for a workstation.** With `--max auto`, it sizes the pool from the RAM actually free when it starts (so a running Android Studio or emulator counts), keeps 6 GB of that for your IDE and browser, and logs the computation. Set `--max 2`, for example, for a hard ceiling.
 
 | Option | Default | |
 |---|---|---|
@@ -128,7 +128,7 @@ sudo ./install.sh --api 34 --variant google_apis --memory 2048 --max auto --warm
 | `--api` | 34 | Android API level |
 | `--variant` | google_apis | `google_apis`, `google_apis_playstore` or `default` |
 | `--memory` | 2048 | Guest RAM per emulator (MB) |
-| `--max` | auto | Max concurrent emulators. `auto` sizes from RAM and CPU, capped at 16 (adb's auto-discovery limit) |
+| `--max` | auto | Max concurrent emulators. `auto` sizes from the RAM available at startup (minus `ram_reserve_mb`) and CPU, capped at 16 (adb's auto-discovery limit) |
 | `--warm` | 1 | Emulators kept booted for instant leases |
 | `--port` / `--bind` | 8765 / 0.0.0.0 | HTTP listener |
 | `--ksm` | off | Enable KSM memory deduplication |

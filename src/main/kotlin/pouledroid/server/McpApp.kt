@@ -138,6 +138,7 @@ fun Application.pouledroid(app: AppContext, managePool: Boolean = true) {
 
     if (managePool) {
         monitor.subscribe(ApplicationStarted) {
+            if (config.maxEmulators.toIntOrNull() == null) log.info(config.capacitySummary())
             log.info("pool capacity ${app.pool.capacity} emulators (${app.pool.minWarm} warm)")
             runBlocking { app.pool.start() }
         }

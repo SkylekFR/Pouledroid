@@ -103,7 +103,8 @@ suspend fun localSetup(
     val image = if (sdk.hasAvd(config.avdName)) null else systemImage(options.api, options.variant)
     val missing = sdk.missingPackages(image)
     if (missing.isNotEmpty()) {
-        say("Installing ${missing.joinToString(", ")} (the system image is about 1.5 GB, be patient)")
+        val note = if (image != null && image in missing) "the system image takes about 4 GB on disk, be patient" else "be patient"
+        say("Installing ${missing.joinToString(", ")} ($note)")
         sdk.install(missing)
     }
     if (image != null) {
