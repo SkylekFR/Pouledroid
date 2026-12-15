@@ -22,14 +22,28 @@ import javax.imageio.ImageWriteParam
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** Quotes text for `adb shell input text`, which reads `%s` as a space. */
-fun inputTextArgument(text: String): String {
+/**
+ * Quotes text for `adb shell input text`, one argument per `input text` call. Android's `input`
+ * turns every `%s` into a space and leaves every other character, `%` and `\` included, as is.
+ * So spaces are sent as `%s`, and a literal "%s" in the text is split over two calls ("%", then
+ * "s...") so that `input` never sees it as a space.
+ */
+fun inputTextArguments(text: String): List<String> {
     if (text.any { it.code > 127 }) {
         throw JourneyException(
             "`input text` only supports ASCII; for other text, paste it in the app or use an IME-based helper through shell",
         )
     }
-    return shellQuote(text.replace("%", "\\%").replace(" ", "%s"))
+    val chunks = mutableListOf<String>()
+    var start = 0
+    var split = text.indexOf("%s")
+    while (split >= 0) {
+        chunks += text.substring(start, split + 1) // up to and including the %
+        start = split + 1
+        split = text.indexOf("%s", start)
+    }
+    chunks += text.substring(start)
+    return chunks.filter { it.isNotEmpty() }.map { shellQuote(it.replace(" ", "%s")) }
 }
 
 /** A [Device] driven over adb and UI Automator. The only class that knows adb's command strings. */
@@ -51,7 +65,7 @@ class AdbDevice(private val adb: Adb) : Device {
     }
 
     override suspend fun typeText(text: String) {
-        adb.shell("input text ${inputTextArgument(text)}").check("input text")
+        for (argument in inputTextArguments(text)) adb.shell("input text $argument").check("input text")
     }
 
     override suspend fun pressKey(key: String) {

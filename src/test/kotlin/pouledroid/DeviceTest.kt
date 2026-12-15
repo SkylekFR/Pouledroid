@@ -7,7 +7,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import pouledroid.android.AdbDevice
-import pouledroid.android.inputTextArgument
+import pouledroid.android.inputTextArguments
 import pouledroid.android.runCommand
 import pouledroid.domain.DeviceException
 import pouledroid.domain.JourneyException
@@ -90,10 +90,18 @@ class DeviceTest {
 
     @Test
     fun `text is escaped for adb input`() {
-        val argument = inputTextArgument("it's a \$test & more")
-        // Once the device's shell unquotes it, `input` sees %s for spaces and the other characters as is.
-        assertEquals("it's%sa%s\$test%s&%smore", shellUnquote(argument))
-        assertFailsWith<JourneyException> { inputTextArgument("héllo") }
+        // What `input text` types for one argument once the device's shell has unquoted it.
+        fun typed(argument: String) = shellUnquote(argument).replace("%s", " ")
+        fun typedAll(text: String) = inputTextArguments(text).joinToString("") { typed(it) }
+
+        val arguments = inputTextArguments("it's a \$test & more")
+        // `input` sees %s for spaces and the other characters as is.
+        assertEquals(listOf("it's%sa%s\$test%s&%smore"), arguments.map { shellUnquote(it) })
+        assertEquals("100% done", typedAll("100% done"))
+        assertEquals("a %s b", typedAll("a %s b"))
+        assertEquals("50%sale %", typedAll("50%sale %"))
+        assertEquals(2, inputTextArguments("50%sale").size)
+        assertFailsWith<JourneyException> { inputTextArguments("héllo") }
     }
 
     @Test

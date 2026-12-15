@@ -99,8 +99,42 @@ object Platform {
         } catch (e: Exception) {
             null
         }
-        // In a container /proc/meminfo shows the host's RAM; the JVM's total honours the container's limit.
-        return minOf(measured ?: osBean?.freeMemorySize?.div(1024 * 1024) ?: totalRamMb(), totalRamMb())
+        val available = minOf(measured ?: osBean?.freeMemorySize?.div(1024 * 1024) ?: totalRamMb(), totalRamMb())
+        // In a container /proc/meminfo shows the host's RAM: what counts is what is left of the
+        // container's own memory limit.
+        val inContainer = if (isLinux) cgroupRemainingMb() else null
+        return if (inContainer != null) minOf(available, inContainer) else available
+    }
+
+    /**
+     * What is left of this process's cgroup memory limit, in MB, or null without a limit.
+     * Page cache the kernel can reclaim (inactive_file) doesn't count as used.
+     */
+    fun cgroupRemainingMb(root: File = File("/sys/fs/cgroup")): Long? = try {
+        val v2 = File(root, "memory.max")
+        val v1 = File(root, "memory/memory.limit_in_bytes")
+        when {
+            v2.exists() -> cgroupRemainingMb(
+                v2.readText(), File(root, "memory.current").readText(),
+                File(root, "memory.stat").takeIf { it.exists() }?.readText().orEmpty(), statKey = "inactive_file",
+            )
+            v1.exists() -> cgroupRemainingMb(
+                v1.readText(), File(root, "memory/memory.usage_in_bytes").readText(),
+                File(root, "memory/memory.stat").takeIf { it.exists() }?.readText().orEmpty(), statKey = "total_inactive_file",
+            )
+            else -> null
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** limit - (usage - reclaimable cache), from the text of the cgroup files, in MB. */
+    fun cgroupRemainingMb(limit: String, usage: String, stat: String, statKey: String): Long? {
+        val limitBytes = limit.trim().toLongOrNull() ?: return null // "max": no limit
+        if (limitBytes >= Long.MAX_VALUE / 2) return null // cgroup v1 says "no limit" with a huge number
+        val used = usage.trim().toLongOrNull() ?: return null
+        val reclaimable = Regex("""^$statKey (\d+)$""", RegexOption.MULTILINE).find(stat)?.groupValues?.get(1)?.toLong() ?: 0
+        return ((limitBytes - (used - reclaimable)).coerceAtLeast(0)) / (1024 * 1024)
     }
 
     /** MemAvailable from the text of /proc/meminfo, in MB. */
