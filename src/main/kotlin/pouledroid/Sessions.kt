@@ -1,8 +1,11 @@
 package pouledroid
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import pouledroid.domain.Device
 import pouledroid.domain.JourneyException
 import pouledroid.domain.LeaseException
+import pouledroid.domain.ShellResult
 import pouledroid.journeys.Actions
 import pouledroid.journeys.DeviceProvider
 import pouledroid.journeys.Journey
@@ -33,22 +36,46 @@ class DeviceSession(private val lease: Lease, val device: Device, context: StepC
     var recording: Recording? = null
         private set
 
-    /** Keeps the lease from expiring while [block] runs, however long it takes. */
+    /**
+     * Held while a recordable step runs and while a recording starts or stops, so that a step
+     * lands in the recording that was running when it started, never in the next one or nowhere.
+     */
+    private val recordingLock = Mutex()
+
+    /**
+     * Keeps the lease from expiring while [block] runs, however long it takes. Wrap any device
+     * work in it: if the lease is released meanwhile, [block] is stopped before the device is
+     * handed to someone else.
+     */
     override suspend fun <T> keepAlive(block: suspend () -> T): T = lease.keepAlive(block)
 
-    /** Runs a step now. When recording, keeps it (in its replayable form) once it succeeded. */
+    /**
+     * Runs a step now. When recording, keeps it (in its replayable form) once it succeeded.
+     * [timeoutSeconds] overrides the step's timeout; when it is longer than the replay would wait,
+     * it is recorded, so that the replay waits as long as the live call did.
+     */
     suspend fun perform(step: Step, timeoutSeconds: Double? = null) = keepAlive {
-        Actions.validate(step)
-        val keep = recording?.let { recordable(step, device) }
-        executor.execute(step, timeoutSeconds)
-        if (keep != null) recording?.steps?.add(keep)
+        recordingLock.withLock {
+            Actions.validate(step)
+            val keep = recording?.let { withLongerTimeout(recordable(step, device), timeoutSeconds) }
+            executor.execute(step, timeoutSeconds)
+            if (keep != null) recording?.steps?.add(keep)
+        }
     }
 
-    /** Records a step that was carried out some other way (a raw shell command, for instance). */
-    fun record(step: Step) {
-        val recording = recording ?: return
-        Actions.validate(step)
-        recording.steps += step
+    private fun withLongerTimeout(step: Step, timeoutSeconds: Double?): Step =
+        if (timeoutSeconds != null && timeoutSeconds > executor.timeoutFor(step)) step + ("timeout" to timeoutSeconds) else step
+
+    /**
+     * Runs a raw shell command; recorded as a `shell` step when it succeeds, with its timeout
+     * when that is not the default one.
+     */
+    suspend fun shell(command: String, timeoutSeconds: Double): ShellResult = keepAlive {
+        recordingLock.withLock {
+            val result = device.shell(command, timeoutSeconds)
+            if (result.exitCode == 0) recording?.steps?.add(withLongerTimeout(mapOf("shell" to command), timeoutSeconds))
+            result
+        }
     }
 
     /** Converts coordinates from the last screenshot (if [space] is "screenshot") to device pixels. */
@@ -59,20 +86,21 @@ class DeviceSession(private val lease: Lease, val device: Device, context: StepC
         return x.roundToInt() to y.roundToInt()
     }
 
-    fun startRecording(name: String, description: String = "") {
-        recording = Recording(name, description)
+    suspend fun startRecording(name: String, description: String = "") {
+        val started = Recording(name, description)
+        recordingLock.withLock { recording = started }
     }
 
     /**
      * Stops recording and hands the journey to [keep] (to save it, for instance). The recording
      * is cleared only once [keep] succeeded, so a failed save can be retried without losing steps.
      */
-    fun <T> stopRecording(params: Map<String, String> = emptyMap(), keep: (Journey) -> T): T {
+    suspend fun <T> stopRecording(params: Map<String, String> = emptyMap(), keep: (Journey) -> T): T = recordingLock.withLock {
         val journey = recording?.toJourney(params)
             ?: throw JourneyException("no recording in progress on this lease; call start_recording first")
         val result = keep(journey)
         recording = null
-        return result
+        result
     }
 }
 
@@ -97,6 +125,12 @@ class SessionManager(private val pool: Pool, private val contextFor: (Device) ->
     fun get(leaseId: String): DeviceSession {
         pool.get(leaseId)
         return sessions[leaseId] ?: throw LeaseException("no session for lease '$leaseId'; call acquire_device again")
+    }
+
+    /** Runs device work on a lease's session, keeping the lease alive (and owned) meanwhile. */
+    suspend fun <T> use(leaseId: String, block: suspend (DeviceSession) -> T): T {
+        val session = get(leaseId)
+        return session.keepAlive { block(session) }
     }
 
     /** Releases the lease. Returns true if an unsaved recording was thrown away. */

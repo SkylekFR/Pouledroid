@@ -55,9 +55,15 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("pouledroid-" + [guid]::NewG
 New-Item -ItemType Directory $tmp | Out-Null
 try {
     $package = Join-Path $tmp "pouledroid.zip"
-    try {
-        if ($zip -match '^https?://') { Invoke-WebRequest $zip -OutFile $package -UseBasicParsing } else { Copy-Item $zip $package }
-    } catch {
+    # A local zip must exist: a missing file is an error, never a reason to build other code.
+    # Only a release that cannot be downloaded falls back to building from source.
+    $downloaded = $true
+    if ($zip -match '^https?://') {
+        try { Invoke-WebRequest $zip -OutFile $package -UseBasicParsing } catch { $downloaded = $false }
+    } else {
+        Copy-Item $zip $package
+    }
+    if (-not $downloaded) {
         Write-Host "==> No release to download yet: building from source (a few minutes)"
         Invoke-WebRequest $source -OutFile (Join-Path $tmp "source.zip") -UseBasicParsing
         Expand-Archive (Join-Path $tmp "source.zip") (Join-Path $tmp "source")
@@ -83,7 +89,8 @@ try {
 # A small launcher that runs pouledroid with the Java found at install time. cmd.exe reads batch
 # files in the console's code page, so a profile folder with accents must not be written into
 # it: the app is found next to the launcher (%~dp0), Java through %USERPROFILE% and friends,
-# and only if non-ASCII is still left is the file switched to UTF-8 (chcp 65001).
+# and only if non-ASCII is still left is the file switched to UTF-8 (chcp 65001). `setlocal` keeps
+# the JAVA_HOME it sets inside this run, so the caller's console keeps its own.
 function ConvertTo-BatchPath($path) {
     foreach ($name in "LOCALAPPDATA", "USERPROFILE", "ProgramFiles") {
         $prefix = [Environment]::GetEnvironmentVariable($name)
@@ -96,6 +103,7 @@ function ConvertTo-BatchPath($path) {
 $javaForBatch = ConvertTo-BatchPath $java
 $launcher = @"
 @echo off
+setlocal
 if defined POULEDROID_JAVA_HOME (set "JAVA_HOME=%POULEDROID_JAVA_HOME%") else (set "JAVA_HOME=$javaForBatch")
 "%~dp0..\app\bin\pouledroid.bat" %*
 "@

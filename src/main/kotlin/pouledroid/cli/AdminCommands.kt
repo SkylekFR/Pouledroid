@@ -125,6 +125,14 @@ class ClientConfigCommand : CliktCommand(name = "client-config") {
 
     override fun run() {
         val config = global.loadConfig()
-        printClientConfig(config, host ?: if (config.host in LOCAL_HOSTS) "127.0.0.1" else InetAddress.getLocalHost().canonicalHostName)
+        printClientConfig(config, host ?: if (config.host in LOCAL_HOSTS) "127.0.0.1" else thisMachine())
+    }
+
+    /** This machine's name as the network knows it; the user must give it when it cannot be resolved. */
+    private fun thisMachine(): String = try {
+        InetAddress.getLocalHost().canonicalHostName
+    } catch (e: java.net.UnknownHostException) {
+        System.err.println("cannot work out this machine's host name (${e.message}): give the one clients use with --host")
+        throw ProgramResult(1)
     }
 }

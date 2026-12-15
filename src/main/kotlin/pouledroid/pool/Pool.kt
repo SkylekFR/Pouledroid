@@ -14,6 +14,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -34,11 +35,16 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Logger
 
 private val log = Logger.getLogger("pouledroid.pool")
 
-enum class SlotState { BOOTING, IDLE, LEASED, RESETTING, STOPPING }
+/**
+ * RELEASING: given back while its holder's operations still ran; nobody gets it until they have
+ * stopped. RESETTING: restarting from the clean snapshot.
+ */
+enum class SlotState { BOOTING, IDLE, LEASED, RELEASING, RESETTING, STOPPING }
 
 /** One agent's exclusive right to use one emulator. */
 class Lease(val id: String, instance: Instance, val label: String) {
@@ -64,13 +70,15 @@ class Lease(val id: String, instance: Instance, val label: String) {
         }
     }
 
+    private val ended get() = lastSeenNanos.get() == ENDED
+
     /**
      * Ends the lease if it has had no activity for [ttlSeconds]. Atomic with [renew]: a tool call
      * either renews the lease first (and it is kept), or finds it ended (and gets a clear error).
      */
     internal fun expireIfIdle(ttlSeconds: Int): Boolean {
         val seen = lastSeenNanos.get()
-        if (seen == ENDED || holds.get() > 0 || System.nanoTime() - seen < ttlSeconds * 1_000_000_000L) return false
+        if (seen == ENDED || holds.value > 0 || System.nanoTime() - seen < ttlSeconds * 1_000_000_000L) return false
         return lastSeenNanos.compareAndSet(seen, ENDED)
     }
 
@@ -78,27 +86,55 @@ class Lease(val id: String, instance: Instance, val label: String) {
     internal fun end() = lastSeenNanos.set(ENDED)
 
     /** How many server-side operations are using the lease right now (see [keepAlive]). */
-    private val holds = AtomicInteger(0)
+    private val holds = MutableStateFlow(0)
+
+    /** The jobs of those operations, so that a release can stop them. */
+    private val operations = ConcurrentHashMap.newKeySet<Job>()
+
+    /** True while an operation runs on the device (see [keepAlive]). */
+    internal val busy get() = holds.value > 0
 
     /**
-     * Keeps the lease from expiring while [block] runs: a journey replay, a test plan or a long
-     * step can take longer than `lease_ttl_s` without any new tool call. The idle time counts
-     * again from the end of [block].
+     * Runs device work for the holder of the lease. The lease cannot expire while [block] runs:
+     * a journey replay, a test plan or a long step can take longer than `lease_ttl_s` without any
+     * new tool call. The idle time counts again from the end of [block].
+     *
+     * If the lease is released meanwhile, [block] is cancelled (and the pool waits for it to stop
+     * before anyone else gets the device); the caller then gets a [LeaseException].
      */
     suspend fun <T> keepAlive(block: suspend () -> T): T {
-        holds.incrementAndGet()
-        // Renewing after counting the hold makes it atomic with expireIfIdle: either the reaper
-        // ended the lease first (renew fails), or its compare-and-set fails on the new time.
-        if (!renew()) {
-            holds.decrementAndGet()
-            throw LeaseException("lease '$id' expired; call acquire_device again.")
-        }
+        holds.update { it + 1 }
         try {
-            return block()
+            // Renewing after counting the hold makes it atomic with expireIfIdle: either the reaper
+            // ended the lease first (renew fails), or its compare-and-set fails on the new time.
+            if (!renew()) throw LeaseException("lease '$id' expired; call acquire_device again.")
+            return coroutineScope {
+                val operation = coroutineContext.job
+                operations += operation
+                try {
+                    // Ended just before we registered: stopOperations() may not have seen us.
+                    if (ended) throw releasedError()
+                    block()
+                } finally {
+                    operations -= operation
+                }
+            }
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive() // our caller was cancelled: keep that cancellation
+            if (ended) throw releasedError() // stopOperations() cancelled us
+            throw e
         } finally {
             renew()
-            holds.decrementAndGet()
+            holds.update { it - 1 }
         }
+    }
+
+    private fun releasedError() = LeaseException("lease '$id' was released while this operation ran; call acquire_device again.")
+
+    /** Cancels the operations running on the lease and waits until they are all over. Call once it has ended. */
+    internal suspend fun stopOperations() {
+        operations.forEach { it.cancel() }
+        holds.first { it == 0 }
     }
 
     private companion object {
@@ -242,11 +278,13 @@ class Pool(
         try {
             while (true) {
                 val seen: Long
+                val belowCapacity: Boolean
                 val slot: Slot? = lock.withLock {
                     if (closed) throw PoolException("pool is shutting down")
                     seen = changes.value
-                    val idle = slots.values.filter { it.state == SlotState.IDLE }.minByOrNull { it.port }
+                    val idle = liveIdleSlot()
                     if (idle != null) return newLease(idle, label)
+                    belowCapacity = slots.size < capacity
                     freePort()?.let { port -> Slot(port, SlotState.BOOTING).also { slots[port] = it } }
                 }
                 if (slot != null) {
@@ -260,25 +298,31 @@ class Pool(
                             "Retry later or with a longer wait_seconds.",
                     )
                 }
-                withTimeoutOrNull((remaining * 1000).toLong().coerceAtLeast(1)) { changes.first { it != seen } }
+                // Below capacity, only ports held by emulators we don't own stopped us. Nothing in
+                // the pool changes when one of them exits, so look at the ports again now and then.
+                val wait = if (belowCapacity) minOf(remaining, FOREIGN_PORT_RECHECK_SECONDS) else remaining
+                withTimeoutOrNull((wait * 1000).toLong().coerceAtLeast(1)) { changes.first { it != seen } }
             }
         } finally {
             waitingCount.decrementAndGet()
         }
 
         // The boot runs in the pool's scope, so that close() waits for it and stops its emulator.
-        val booting = scope.async { bootForLease(reserved, label) }
+        // The lease it publishes is also kept aside: if the boot is cancelled just after publishing
+        // it, the Deferred holds no result, but that lease must still be taken back.
+        val published = AtomicReference<Lease?>(null)
+        val booting = scope.async { bootForLease(reserved, label, published) }
         try {
             return booting.await()
         } catch (e: CancellationException) {
-            cleanup { reclaim(booting, reserved) }
+            cleanup { reclaim(booting, reserved, published) }
             currentCoroutineContext().ensureActive() // we were cancelled ourselves: keep that cancellation
             throw PoolException("pool is shutting down") // the pool cancelled the boot
         }
     }
 
     /** Boots the emulator of a reserved slot and leases it to [label]; runs in [scope]. */
-    private suspend fun bootForLease(reserved: Slot, label: String): Lease {
+    private suspend fun bootForLease(reserved: Slot, label: String, published: AtomicReference<Lease?>): Lease {
         val job = currentCoroutineContext()[Job]
         val instance = try {
             backend.boot(reserved.port)
@@ -300,7 +344,7 @@ class Pool(
                     }
                     else -> {
                         reserved.instance = instance
-                        newLease(reserved, label)
+                        newLease(reserved, label).also { published.set(it) }
                     }
                 }
             }
@@ -322,10 +366,10 @@ class Pool(
      * After an acquisition was cancelled: makes sure the boot is over and that no lease is left
      * for an agent that will never use it. Its emulator stays in the pool as an idle device.
      */
-    private suspend fun reclaim(booting: Deferred<Lease>, reserved: Slot) {
+    private suspend fun reclaim(booting: Deferred<Lease>, reserved: Slot, published: AtomicReference<Lease?>) {
         booting.cancel()
         booting.join()
-        val lease = runCatching { booting.await() }.getOrNull()
+        val lease = published.get()
         if (lease != null) {
             lock.withLock { if (leases[lease.id] === lease) endLease(lease, reset = false) }
         } else {
@@ -416,25 +460,52 @@ class Pool(
         }
     }
 
-    /** Ends a lease and gives its slot back to the pool. Call with [lock] held. */
+    /**
+     * Ends a lease and gives its slot back to the pool. If the holder still has operations
+     * running on the device (a journey replay, say), they are cancelled and the slot waits,
+     * RELEASING, until they are over: nothing the old holder started touches the next one's device.
+     * Call with [lock] held.
+     */
     private fun endLease(lease: Lease, reset: Boolean) {
         lease.end()
         leases.remove(lease.id, lease)
         leaseEnded(lease.id)
-        run {
-            val slot = slots[lease.port]?.takeIf { it.lease === lease } ?: return@run
-            slot.lease = null
-            if (reset) {
-                slot.state = SlotState.RESETTING
-                slot.dirty = false // the reset below runs before anyone can lease the slot again
-                scope.launch { resetSlot(slot) }
-            } else {
-                slot.state = SlotState.IDLE
-                slot.idleSince = now()
-                slot.dirty = true
-                signalChange()
-            }
+        val slot = slots[lease.port]?.takeIf { it.lease === lease } ?: return
+        slot.lease = null
+        if (!lease.busy) return giveBack(slot, reset)
+        slot.state = SlotState.RELEASING
+        scope.launch {
+            lease.stopOperations()
+            lock.withLock { if (slots[slot.port] === slot && slot.state == SlotState.RELEASING) giveBack(slot, reset) }
         }
+    }
+
+    /** Makes a slot nobody holds any more idle, after a reset unless told otherwise. Call with [lock] held. */
+    private fun giveBack(slot: Slot, reset: Boolean) {
+        if (reset) {
+            slot.state = SlotState.RESETTING
+            slot.dirty = false // the reset below runs before anyone can lease the slot again
+            scope.launch { resetSlot(slot) }
+        } else {
+            slot.state = SlotState.IDLE
+            slot.idleSince = now()
+            slot.dirty = true
+            signalChange()
+        }
+    }
+
+    /**
+     * The idle slot to lease next. An emulator that died while idle is not handed out: it is
+     * stopped and forgotten now, rather than at the next reaper pass, so that a replacement boots.
+     * Call with [lock] held.
+     */
+    private fun liveIdleSlot(): Slot? {
+        for (slot in slots.values.filter { it.state == SlotState.IDLE }.sortedBy { it.port }) {
+            if (backend.isAlive(slot.instance!!)) return slot
+            log.warning("idle emulator on port ${slot.port} died")
+            if (claimForStop(slot)) scope.launch { stopClaimed(slot) }
+        }
+        return null
     }
 
     private fun newLease(slot: Slot, label: String): Lease {
@@ -634,6 +705,9 @@ class Pool(
         )
     }
 }
+
+/** How often an agent waiting for a port held by an emulator we don't own looks again. */
+private const val FOREIGN_PORT_RECHECK_SECONDS = 2.0
 
 /** Monotonic time in seconds: only good for measuring durations. */
 internal fun now(): Double = System.nanoTime() / 1e9

@@ -82,13 +82,20 @@ sealed interface ApkSource {
 class ApkInstaller(workDir: Path? = null) {
     private val workDir = workDir?.takeIf { it.isDirectory() }
 
+    suspend fun install(device: Device, source: ApkSource, grantPermissions: Boolean = true): String =
+        withLocalCopy(source) { local -> device.install(Path(local.path), grantPermissions) }
+
+    /**
+     * Downloads or decodes [source] once, and gives [block] the APK as a file on the server; the
+     * file is deleted when [block] is over. A test plan uses it to install one copy on every device.
+     */
     @OptIn(kotlin.io.path.ExperimentalPathApi::class)
-    suspend fun install(device: Device, source: ApkSource, grantPermissions: Boolean = true): String {
+    suspend fun <T> withLocalCopy(source: ApkSource, block: suspend (ApkSource.ServerPath) -> T): T {
         val temp = withContext(Dispatchers.IO) {
             if (workDir != null) Files.createTempDirectory(workDir, "apk") else Files.createTempDirectory("apk")
         }
         try {
-            return device.install(materialize(source, temp), grantPermissions)
+            return block(ApkSource.ServerPath(materialize(source, temp).toString()))
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { temp.deleteRecursively() } // even when cancelled
         }

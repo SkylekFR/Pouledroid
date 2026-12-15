@@ -3,7 +3,7 @@ package pouledroid.server.tools
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import pouledroid.domain.DeviceException
+import pouledroid.domain.PouledroidException
 import pouledroid.pool.PoolStatus
 import pouledroid.server.AppContext
 import pouledroid.server.ToolRegistry
@@ -26,16 +26,22 @@ fun ToolRegistry.leaseTools(app: AppContext) {
     ) { args ->
         val session = app.sessions.open(args.string("label"), args.int("wait_seconds").toDouble())
         val device = session.device
+        // Extra information only; null if the device cannot tell (or the lease ended meanwhile).
+        val details = try {
+            session.keepAlive {
+                val size = device.screenSize()
+                "${size.width}x${size.height}" to device.androidVersion()
+            }
+        } catch (e: PouledroidException) {
+            null
+        }
         json(
             buildJsonObject {
                 put("lease_id", session.leaseId)
                 put("serial", device.serial)
-                try {
-                    val size = device.screenSize()
-                    put("screen", "${size.width}x${size.height}")
-                    put("android_sdk", device.androidVersion())
-                } catch (e: DeviceException) {
-                    // Extra information only.
+                details?.let { (screen, sdk) ->
+                    put("screen", screen)
+                    put("android_sdk", sdk)
                 }
                 put("lease_ttl_seconds", app.config.leaseTtlSeconds)
                 put("note", "Call release_device(lease_id) when done.")

@@ -15,8 +15,22 @@ fun consoleReport(report: PlanReport): String {
     return lines.joinToString("\n")
 }
 
-private fun escapeXml(text: String) =
-    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+/**
+ * Text that XML 1.0 can hold: escaped markup, and no characters it forbids. Failure details can
+ * carry raw shell output with control characters, such as the ESC of terminal colors.
+ */
+internal fun escapeXml(text: String) =
+    xmlCharacters(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+/** [text] without the code points XML 1.0 forbids (most control characters, lone surrogates, U+FFFE, U+FFFF). */
+private fun xmlCharacters(text: String): String {
+    val kept = StringBuilder(text.length)
+    text.codePoints().forEach { c ->
+        val allowed = c == 0x9 || c == 0xA || c == 0xD || c in 0x20..0xD7FF || c in 0xE000..0xFFFD || c in 0x10000..0x10FFFF
+        if (allowed) kept.appendCodePoint(c)
+    }
+    return kept.toString()
+}
 
 /** The JUnit XML format that CI systems (GitHub Actions, GitLab, Jenkins...) display. */
 fun junitReport(report: PlanReport): String {

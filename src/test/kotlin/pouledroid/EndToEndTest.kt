@@ -119,11 +119,19 @@ class EndToEndTest {
             .also { it.environment().apply { clear(); putAll(environment) } }
     }
 
+    /**
+     * Runs a command and returns its exit code and output. The output goes to a file, not a pipe,
+     * so a command that hangs cannot block the read: it is killed (with its children) after 120 s.
+     */
     private fun cli(vararg args: String): Pair<Int, String> {
-        val process = pouledroid(*args).start()
-        val output = process.inputStream.bufferedReader().readText()
-        process.waitFor(120, TimeUnit.SECONDS)
-        return process.exitValue() to output
+        val log = Files.createTempFile(tmp, "cli", ".log")
+        val process = pouledroid(*args).redirectOutput(log.toFile()).start()
+        if (!process.waitFor(120, TimeUnit.SECONDS)) {
+            process.descendants().forEach { it.destroyForcibly() }
+            process.destroyForcibly()
+            fail("pouledroid ${args.joinToString(" ")} did not finish in 120 s:\n${log.readText()}")
+        }
+        return process.exitValue() to log.readText()
     }
 
     private fun get(url: String) = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI(url)).build(), HttpResponse.BodyHandlers.ofString())

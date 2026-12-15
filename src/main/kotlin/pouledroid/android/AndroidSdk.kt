@@ -90,10 +90,13 @@ val httpDownload = Downloader { url, destination ->
  * `bin/` folders are made executable afterwards.
  */
 fun extractZip(zip: Path, destination: Path) {
+    // One absolute, normalized base for both resolving and checking: with a relative
+    // destination such as "./sdk/x", a normalized target would never start with it.
+    val base = destination.toAbsolutePath().normalize()
     ZipFile(zip.toFile()).use { archive ->
         for (entry in archive.entries()) {
-            val target = destination.resolve(entry.name).normalize()
-            require(target.startsWith(destination)) { "unsafe path in zip: ${entry.name}" }
+            val target = base.resolve(entry.name).normalize()
+            require(target.startsWith(base)) { "unsafe path in zip: ${entry.name}" }
             if (entry.isDirectory) {
                 target.createDirectories()
                 continue

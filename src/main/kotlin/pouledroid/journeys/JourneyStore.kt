@@ -16,7 +16,12 @@ import kotlin.io.path.writeText
 
 /** Where journeys are kept. */
 interface JourneyStore {
+    /** The journeys that load. A broken file is left out: see [names] and [problems]. */
     fun list(): List<Journey>
+    /** The name of every saved journey, broken ones included, so that "run them all" also runs those. */
+    fun names(): List<String>
+    /** Saved journeys that do not load, by name, with the reason. */
+    fun problems(): Map<String, String>
     fun get(name: String): Journey
     /** Returns where it was saved. */
     fun save(journey: Journey): String
@@ -33,24 +38,37 @@ class YamlJourneyStore(val root: Path) : JourneyStore {
 
     override fun exists(name: String) = path(name).exists()
 
-    override fun list(): List<Journey> {
+    override fun names(): List<String> {
         if (!root.exists()) return emptyList()
-        return root.listDirectoryEntries("*.yaml").sorted().mapNotNull { file ->
-            try {
-                Journey.fromYaml(file.readText(), name = file.nameWithoutExtension)
-            } catch (e: JourneyException) {
-                null // one broken file must not hide the others
-            }
+        // Only files that get() can open: "my journey.yaml" is not a valid journey name.
+        return root.listDirectoryEntries("*.yaml").map { it.nameWithoutExtension }.filter(::isJourneyName).sorted()
+    }
+
+    /** Each saved journey, loaded, or the reason it does not load. One broken file must not hide the others. */
+    private fun loadAll(): Map<String, Result<Journey>> = names().associateWith { name ->
+        try {
+            Result.success(get(name))
+        } catch (e: JourneyException) {
+            Result.failure(e)
         }
     }
+
+    override fun list(): List<Journey> = loadAll().values.mapNotNull { it.getOrNull() }
+
+    override fun problems(): Map<String, String> =
+        loadAll().mapNotNull { (name, result) -> result.exceptionOrNull()?.let { name to (it.message ?: "$it") } }.toMap()
 
     override fun get(name: String): Journey {
         val file = path(name)
         if (!file.exists()) {
-            val known = list().joinToString(", ") { it.name }.ifEmpty { "none" }
+            val known = names().joinToString(", ").ifEmpty { "none" }
             throw JourneyException("no journey named '$name' (known: $known)")
         }
-        return Journey.fromYaml(file.readText(), name = name)
+        try {
+            return Journey.fromYaml(file.readText(), name = name)
+        } catch (e: JourneyException) {
+            throw JourneyException("journey '$name' ($file) is invalid: ${e.message}")
+        }
     }
 
     override fun save(journey: Journey): String {

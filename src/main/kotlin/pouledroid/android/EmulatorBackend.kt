@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import pouledroid.Config
 import pouledroid.Platform
 import pouledroid.domain.DeviceException
+import pouledroid.pool.ADB_LAST_CONSOLE_PORT
 import pouledroid.pool.Backend
 import pouledroid.pool.Instance
 import pouledroid.pool.emulatorPorts
@@ -221,7 +222,7 @@ class EmulatorBackend(private val config: Config) : Backend {
     /** One-off: cold-boots the AVD writable, tunes it, and saves the clean snapshot all instances share. */
     suspend fun prepareSnapshot() {
         val port = emulatorPorts(config.basePort).firstOrNull { isPortFree(it) }
-            ?: throw DeviceException("no free emulator port between 5554 and 5584")
+            ?: throw DeviceException("no free emulator port between ${config.basePort} and $ADB_LAST_CONSOLE_PORT")
         runCommand(listOf(config.adbBin.toString(), "start-server"), 60.0, environment)
         val instance = startProcess(port, readOnly = false, snapshot = null)
         try {
