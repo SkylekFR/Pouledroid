@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "emupool"
+version = "0.1.0"
+description = "Share a pool of Android emulators between many AI agents through one MCP server."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  "mcp>=2,<3",
+  "uvicorn>=0.30",
+  "pillow>=10",
+  "tomli>=2; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27"]
+
+[project.scripts]
+emupool = "emupool.cli:main"
+
+[tool.setuptools]
+packages = ["emupool"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
