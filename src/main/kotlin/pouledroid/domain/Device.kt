@@ -16,10 +16,14 @@ val KEYS = mapOf(
     "move_home" to "KEYCODE_MOVE_HOME", "move_end" to "KEYCODE_MOVE_END", "paste" to "KEYCODE_PASTE",
 )
 
+private val KEYCODE_NUMBER = Regex("[0-9]+")
+private val KEYCODE_NAME = Regex("KEYCODE_[A-Za-z0-9_]+", RegexOption.IGNORE_CASE)
+
 /** Turns "back", "KEYCODE_BACK" or "4" into what `adb shell input keyevent` expects. */
 fun keycode(key: String): String {
     val k = key.trim()
-    if (k.all { it.isDigit() } && k.isNotEmpty() || k.uppercase().startsWith("KEYCODE_")) return k.uppercase()
+    // The result goes unquoted into an adb shell command: only ASCII letters, digits and underscores get through.
+    if (k.matches(KEYCODE_NUMBER) || k.matches(KEYCODE_NAME)) return k.uppercase()
     return KEYS[k.lowercase()]
         ?: throw JourneyException("unknown key '$key'; use one of ${KEYS.keys.sorted()} or a KEYCODE_* name")
 }
