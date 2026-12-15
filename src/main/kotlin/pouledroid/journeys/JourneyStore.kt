@@ -1,6 +1,7 @@
 package pouledroid.journeys
 
 import pouledroid.domain.JourneyException
+import java.nio.file.AccessDeniedException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -61,15 +62,32 @@ class YamlJourneyStore(val root: Path) : JourneyStore {
         val temp = Files.createTempFile(root, ".${journey.name}-", ".tmp")
         try {
             temp.writeText(journey.toYaml())
-            try {
-                Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (e: AtomicMoveNotSupportedException) {
-                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
-            }
+            // One swap at a time: on Windows, two moves onto the same file deny each other.
+            synchronized(swapLock) { swapIn(temp, file) }
         } finally {
             Files.deleteIfExists(temp)
         }
         return file.toString()
+    }
+
+    private val swapLock = Any()
+
+    private fun swapIn(temp: Path, file: Path) {
+        var attempt = 0
+        while (true) {
+            try {
+                try {
+                    Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (e: AtomicMoveNotSupportedException) {
+                    Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+                }
+                return
+            } catch (e: AccessDeniedException) {
+                // Windows refuses to replace a file that a reader has open: wait for it briefly.
+                if (++attempt >= 20) throw e
+                Thread.sleep(50)
+            }
+        }
     }
 
     override fun delete(name: String) {
