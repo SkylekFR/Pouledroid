@@ -91,7 +91,7 @@ suspend fun localSetup(
         writeConfig(configPath, localConfigValues(options, sdkRoot, home))
         say("Wrote $configPath")
     }
-    val config = Config.load(configPath)
+    val config = Config.load(configPath).copy(host = "127.0.0.1")
 
     val sdk = AndroidSdk(
         config.sdkRoot, config.avdHome,
