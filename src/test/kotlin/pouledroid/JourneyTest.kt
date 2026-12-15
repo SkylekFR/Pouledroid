@@ -321,6 +321,37 @@ class JourneyToolsTest {
     }
 
     @Test
+    fun `a broken journey file is listed, and fails a run of all journeys`() = runBlocking<Unit> {
+        val store = YamlJourneyStore(config.journeysPath)
+        store.save(Journey.fromYaml("name: login\nsteps:\n  - press: back\n"))
+        (config.journeysPath / "typo.yaml").toFile().writeText("name: typo\nsteps:\n  - tapp: OK\n")
+        TestServer(config, fakeDevices()).use { server ->
+            TestClient.connect(server.url).use { c ->
+                val listing = c.call("list_journeys").text
+                assertContains(listing, "login: 1 steps")
+                assertContains(listing, "typo: BROKEN")
+            }
+            PouledroidClient.connect("${server.url}/mcp").use { assertEquals(listOf("login", "typo"), it.journeyNames()) }
+            val run = arrayOf("--config", (tmp / "none.toml").toString(), "run", "--server", "${server.url}/mcp")
+            assertEquals(2, captureOutput { runCli(run) }.first, "a CI run of every journey must not pass")
+        }
+    }
+
+    @Test
+    fun `a value outside a parameter's choices is refused`() = runBlocking<Unit> {
+        val devices = mutableListOf<FakeDevice>()
+        TestServer(config, FakeBackend(adbFactory = { FakeDevice(it.serial).also(devices::add) })).use { server ->
+            TestClient.connect(server.url).use { c ->
+                val id = c.call("acquire_device").json["lease_id"]!!.jsonPrimitive.content
+                val tap = c.call("tap", mapOf("lease_id" to id, "x" to 10, "y" to 10, "space" to "screenshots"))
+                assertTrue(tap.isError, tap.text)
+                assertContains(tap.text, "space must be one of screenshot, device")
+                assertTrue(devices.none { device -> device.log.any { it.startsWith("input tap") } })
+            }
+        }
+    }
+
+    @Test
     fun `release_device follows reset_on_release`() = runBlocking<Unit> {
         val backend = fakeDevices()
         TestServer(config.copy(maxEmulators = "1", resetOnRelease = false), backend).use { server ->

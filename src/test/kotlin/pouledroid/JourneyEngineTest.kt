@@ -3,15 +3,20 @@ package pouledroid
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonPrimitive
 import pouledroid.android.Adb
 import pouledroid.android.AdbDevice
 import pouledroid.android.CommandResult
 import pouledroid.domain.JourneyException
+import pouledroid.domain.StepFailedException
 import pouledroid.journeys.Journey
+import pouledroid.journeys.JourneyReport
 import pouledroid.journeys.JourneyRunner
+import pouledroid.journeys.PlanReport
 import pouledroid.journeys.StepContext
 import pouledroid.journeys.StepExecutor
 import pouledroid.journeys.YamlJourneyStore
@@ -22,6 +27,7 @@ import kotlin.io.path.createTempDirectory
 import kotlin.io.path.div
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
+import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -40,6 +46,16 @@ private class UnreadableScreen(val fake: FakeDevice) : Adb {
         } else {
             fake.run(*args, timeoutSeconds = timeoutSeconds)
         }
+}
+
+/** A device whose screen dumps take 45 seconds, as on a struggling emulator. */
+private class SlowScreen(val fake: FakeDevice) : Adb {
+    override val serial = fake.serial
+
+    override suspend fun run(vararg args: String, timeoutSeconds: Double): CommandResult {
+        if (args[0] == "shell" && args[1].startsWith("uiautomator dump")) delay(45_000)
+        return fake.run(*args, timeoutSeconds = timeoutSeconds)
+    }
 }
 
 private fun context(adb: Adb, allowShell: Boolean = true) =
@@ -176,8 +192,9 @@ class JourneyEngineTest {
         assertEquals(0, timedOut.swipes())
     }
 
+    // Real time: the action's deadline uses the clock, which runTest's virtual time would outrun.
     @Test
-    fun `assert_not_visible needs a readable screen`() = runTest {
+    fun `assert_not_visible needs a readable screen`() = runBlocking {
         val adb = UnreadableScreen(FakeDevice()).apply { readable = false }
         val executor = StepExecutor(context(adb))
         val error = assertFailsWith<pouledroid.domain.StepFailedException> {
@@ -215,4 +232,61 @@ class JourneyEngineTest {
         assertTrue(store.get("same").steps.size in 1..20)
         assertEquals(listOf("same.yaml"), root.listDirectoryEntries().map { it.name }, "no temporary files left")
     }
+
+    @Test
+    fun `a step fails when it outlasts its timeout`() = runTest {
+        val executor = StepExecutor(context(FakeDevice()))
+        val error = assertFailsWith<StepFailedException> { executor.execute(mapOf("sleep" to 30, "timeout" to 1)) }
+        assertContains(error.message!!, "1s timeout")
+        executor.execute(mapOf("sleep" to 30)) // no timeout given: the sleep is what was asked for
+    }
+
+    @Test
+    fun `a hanging screen dump cannot stretch a short wait`() = runTest {
+        val slow = SlowScreen(FakeDevice().apply { screen = "login" })
+        val start = currentTime
+        val error = assertFailsWith<StepFailedException> {
+            StepExecutor(context(slow)).execute(mapOf("assert_visible" to "Sign in", "timeout" to 3))
+        }
+        assertContains(error.message!!, "3s timeout")
+        assertTrue(currentTime - start < 45_000, "stopped before the dump ended")
+        // As a StepFailedException, an optional step is skipped and the journey goes on.
+        val journey = Journey("slow", steps = listOf(mapOf("assert_visible" to "Sign in", "timeout" to 3, "optional" to true), mapOf("press" to "back")))
+        val result = JourneyRunner(StepExecutor(context(slow))).run(journey)
+        assertTrue(result.ok, result.summary())
+        assertTrue(result.steps[0].skipped)
+    }
+
+    @Test
+    fun `parameter names must fit in a placeholder`() {
+        val error = assertFailsWith<JourneyException> { parametrize(mapOf("type" to "a@b.c"), mapOf("user-email" to "a@b.c")) }
+        assertContains(error.message!!, "user-email")
+        assertFailsWith<JourneyException> {
+            Journey.fromYaml("name: x\nparams:\n  user-email: a@b.c\nsteps:\n  - type: \"{{user_email}}\"\n")
+        }
+        Journey.fromYaml("name: x\nparams:\n  user_email: a@b.c\nsteps:\n  - type: \"{{user_email}}\"\n")
+    }
+
+    @Test
+    fun `the JUnit report stays valid XML with terminal colors in the output`() {
+        val details = "exit 1: \u001B[31mred\u001B[0m & <tag> \u0000 \uD800 done"
+        val failed = JourneyReport("j", false, 1.0, "emulator-5554", 1, 1, details, details)
+        val xml = pouledroid.cli.junitReport(PlanReport(false, 1.0, 1, listOf(failed)))
+        val suite = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(xml.byteInputStream()).documentElement
+        assertEquals("exit 1: [31mred[0m & <tag>   done", suite.getElementsByTagName("failure").item(0).textContent)
+    }
+
+    @Test
+    fun `broken journey files are named, not hidden`() {
+        val root = createTempDirectory("pouledroid-store")
+        val store = YamlJourneyStore(root)
+        store.save(Journey("good", steps = listOf(mapOf("press" to "back"))))
+        (root / "typo.yaml").writeText("name: typo\nsteps:\n  - tapp: OK\n")
+        assertEquals(listOf("good", "typo"), store.names())
+        assertEquals(listOf("good"), store.list().map { it.name })
+        assertContains(store.problems().getValue("typo"), "tapp")
+        assertContains(assertFailsWith<JourneyException> { store.get("typo") }.message!!, "journey 'typo'")
+    }
+
 }

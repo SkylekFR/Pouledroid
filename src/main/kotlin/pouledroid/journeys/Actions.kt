@@ -25,6 +25,9 @@ abstract class Action(
     /** Throws [JourneyException] if [arg] is malformed. Called before anything runs. */
     open fun validate(arg: Any?, where: String) {}
 
+    /** The timeout of a step that gives none. The step fails if it runs much longer: see [StepExecutor.execute]. */
+    open fun defaultTimeout(arg: Any?): Double = defaultTimeoutSeconds
+
     abstract suspend fun run(context: StepContext, arg: Any?, timeoutSeconds: Double)
 }
 
@@ -342,6 +345,9 @@ object Sleep : Action("sleep", "pause, in seconds") {
     override fun validate(arg: Any?, where: String) {
         if (arg.toString().toDoubleOrNull() == null) throw JourneyException("$where: sleep takes a number of seconds")
     }
+
+    /** A long sleep is what the author asked for: only an explicit, shorter timeout cuts it. */
+    override fun defaultTimeout(arg: Any?) = maxOf(defaultTimeoutSeconds, arg.toString().toDoubleOrNull() ?: 0.0)
 
     override suspend fun run(context: StepContext, arg: Any?, timeoutSeconds: Double) =
         delay((arg.toString().toDouble() * 1000).toLong())

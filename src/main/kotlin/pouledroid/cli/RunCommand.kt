@@ -18,7 +18,6 @@ import pouledroid.PouledroidClient
 import pouledroid.ServerException
 import pouledroid.journeys.PlanReport
 import kotlin.io.path.Path
-import kotlin.io.path.exists
 
 /**
  * How to hand the APK to the server: as a URL, else uploaded (streamed, so any size fits the heap).
@@ -51,7 +50,8 @@ class RunCommand : CliktCommand(name = "run") {
     override fun help(context: Context) = "Run saved journeys on the pool, without AI (for CI)."
 
     override fun run() {
-        val config = if (global.configPath.exists()) Config.load(global.configPath) else Config()
+        // Config.load also works without a file, and applies the POULEDROID_* environment overrides (token, port).
+        val config = Config.load(global.configPath)
         val url = server ?: "http://127.0.0.1:${config.port}/mcp"
         val params = param.associate {
             if ("=" !in it) {
