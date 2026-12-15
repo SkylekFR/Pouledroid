@@ -27,7 +27,11 @@ class ServerException(message: String) : PouledroidException(message)
 class PouledroidClient private constructor(private val http: HttpClient, private val client: Client) : AutoCloseable {
     /** Calls a tool and returns its text; throws [ServerException] if the tool failed. */
     suspend fun call(tool: String, args: Map<String, Any?> = emptyMap()): String {
-        val result = client.callTool(tool, args)
+        val result = client.callTool(
+            tool,
+            args,
+            options = io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions(timeout = kotlin.time.Duration.INFINITE),
+        )
         val body = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
         if (result.isError == true) throw ServerException(body)
         return body
