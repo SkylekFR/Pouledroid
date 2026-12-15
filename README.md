@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/pouledroid-wordmark-dark.png">
+    <img src="assets/logo/pouledroid-wordmark-light.png" alt="PouleDroid" width="480">
+  </picture>
+</p>
+
 # emupool
 
 **One command turns a Linux server into a shared pool of Android emulators that any AI agent can drive through MCP.**
