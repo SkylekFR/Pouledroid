@@ -98,7 +98,7 @@ class TestPlanRunner(
             } catch (e: java.io.IOException) {
                 PlanEntry(journey.name, error = "setup failed: ${e.message}")
             } finally {
-                devices.giveBack(device.leaseId)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { devices.giveBack(device.leaseId) }
             }
         }
 
