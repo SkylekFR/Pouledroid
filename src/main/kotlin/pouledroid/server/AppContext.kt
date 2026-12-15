@@ -1,6 +1,7 @@
 package pouledroid.server
 
 import pouledroid.ApkInstaller
+import pouledroid.ApkUploads
 import pouledroid.Config
 import pouledroid.SessionManager
 import pouledroid.journeys.JourneyStore
@@ -18,6 +19,7 @@ class AppContext(
     val store: JourneyStore,
     val installer: ApkInstaller,
     val plans: TestPlanRunner,
+    val uploads: ApkUploads = ApkUploads(config.stateDir.resolve("uploads")),
 )
 
 /** The composition root: the one place where the concrete classes are chosen and wired together. */

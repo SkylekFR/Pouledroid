@@ -131,7 +131,8 @@ class AndroidSdk(
         if (tool("sdkmanager").exists()) return
         val url = "https://dl.google.com/android/repository/commandlinetools-${Platform.cmdlineToolsOs()}-${CMDLINE_TOOLS_VERSION}_latest.zip"
         println("==> Downloading the Android command-line tools into $root")
-        val temp = Files.createTempDirectory("pouledroid")
+        // Staged next to its destination, so that the final move stays on one file system.
+        val temp = (root / "cmdline-tools").createDirectories().let { Files.createTempDirectory(it, ".download") }
         try {
             val zip = temp / "cmdline-tools.zip"
             downloader.download(url, zip)

@@ -80,12 +80,30 @@ try {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
-# A small launcher that runs pouledroid with the Java found at install time.
-Set-Content -Encoding ASCII (Join-Path $binDir "pouledroid.cmd") @"
+# A small launcher that runs pouledroid with the Java found at install time. cmd.exe reads batch
+# files in the console's code page, so a profile folder with accents must not be written into
+# it: the app is found next to the launcher (%~dp0), Java through %USERPROFILE% and friends,
+# and only if non-ASCII is still left is the file switched to UTF-8 (chcp 65001).
+function ConvertTo-BatchPath($path) {
+    foreach ($name in "LOCALAPPDATA", "USERPROFILE", "ProgramFiles") {
+        $prefix = [Environment]::GetEnvironmentVariable($name)
+        if ($prefix -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            return "%$name%" + $path.Substring($prefix.Length)
+        }
+    }
+    return $path
+}
+$javaForBatch = ConvertTo-BatchPath $java
+$launcher = @"
 @echo off
-if defined POULEDROID_JAVA_HOME (set "JAVA_HOME=%POULEDROID_JAVA_HOME%") else (set "JAVA_HOME=$java")
-"$appDir\bin\pouledroid.bat" %*
+if defined POULEDROID_JAVA_HOME (set "JAVA_HOME=%POULEDROID_JAVA_HOME%") else (set "JAVA_HOME=$javaForBatch")
+"%~dp0..\app\bin\pouledroid.bat" %*
 "@
+if ($javaForBatch -match '[^\x00-\x7F]') {
+    # Non-ASCII left in the file: switch cmd.exe to UTF-8 before it reads the next lines.
+    $launcher = "@chcp 65001 >nul`r`n" + $launcher
+}
+[IO.File]::WriteAllText((Join-Path $binDir "pouledroid.cmd"), $launcher, (New-Object Text.UTF8Encoding $false))
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not ("$userPath" -split ";" | Where-Object { $_ -eq $binDir })) {

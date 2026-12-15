@@ -2,14 +2,21 @@ package pouledroid.pool
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
@@ -23,18 +30,49 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Logger
 
 private val log = Logger.getLogger("pouledroid.pool")
 
-enum class SlotState { BOOTING, IDLE, LEASED, RESETTING }
+enum class SlotState { BOOTING, IDLE, LEASED, RESETTING, STOPPING }
 
 /** One agent's exclusive right to use one emulator. */
 class Lease(val id: String, val instance: Instance, val label: String) {
     val port get() = instance.port
     val serial get() = instance.serial
+
+    /** Last tool call with this lease, in monotonic nanoseconds, or [ENDED] once the lease is over. */
+    private val lastSeenNanos = AtomicLong(System.nanoTime())
+
     /** Last tool call with this lease, in monotonic seconds; used for expiry. */
-    @Volatile var lastSeen: Double = now()
+    val lastSeen: Double get() = lastSeenNanos.get() / 1e9
+
+    /** Records activity; false if the lease has already ended (expired, released or crashed). */
+    internal fun renew(): Boolean {
+        while (true) {
+            val seen = lastSeenNanos.get()
+            if (seen == ENDED) return false
+            if (lastSeenNanos.compareAndSet(seen, System.nanoTime())) return true
+        }
+    }
+
+    /**
+     * Ends the lease if it has had no activity for [ttlSeconds]. Atomic with [renew]: a tool call
+     * either renews the lease first (and it is kept), or finds it ended (and gets a clear error).
+     */
+    internal fun expireIfIdle(ttlSeconds: Int): Boolean {
+        val seen = lastSeenNanos.get()
+        if (seen == ENDED || System.nanoTime() - seen < ttlSeconds * 1_000_000_000L) return false
+        return lastSeenNanos.compareAndSet(seen, ENDED)
+    }
+
+    /** Ends the lease now (release, crash, shutdown). */
+    internal fun end() = lastSeenNanos.set(ENDED)
+
+    private companion object {
+        const val ENDED = Long.MIN_VALUE
+    }
 }
 
 /** A place for one emulator in the pool, on one console port. */
@@ -99,7 +137,18 @@ class Pool(
     private fun leaseEnded(leaseId: String) = releaseListeners.forEach { it(leaseId) }
 
     private fun signalChange() {
-        changes.value++
+        changes.update { it + 1 }
+    }
+
+    /** Runs cleanup that must finish even when the caller is being cancelled. */
+    private suspend fun <T> cleanup(block: suspend () -> T): T = withContext(NonCancellable) { block() }
+
+    private suspend fun stopQuietly(instance: Instance) = cleanup {
+        try {
+            backend.stop(instance)
+        } catch (e: Exception) {
+            log.warning("stop of ${instance.serial} failed: $e")
+        }
     }
 
     // ---- Lifecycle
@@ -118,19 +167,25 @@ class Pool(
         ensureWarm()
     }
 
-    suspend fun close() {
-        closed = true
+    /**
+     * Stops every emulator. Waiting agents are woken up and fail; boots in progress stop their
+     * emulator instead of publishing it.
+     */
+    suspend fun close(): Unit = cleanup {
+        lock.withLock { closed = true }
+        signalChange()
         scope.cancel()
-        scope.coroutineContext[kotlinx.coroutines.Job]?.join()
+        scope.coroutineContext[Job]?.join() // background boots and resets run their cleanup first
         val running = lock.withLock {
             val instances = slots.values.mapNotNull { it.instance }
             slots.clear()
+            leases.values.forEach { it.end() }
             leases.clear()
             instances
         }
-        for (instance in running) {
-            runCatching { backend.stop(instance) }
-        }
+        // In parallel: each stop can take a while, and service managers give shutdown a deadline.
+        coroutineScope { running.map { async { stopQuietly(it) } }.awaitAll() }
+        Unit
     }
 
     // ---- Leasing
@@ -139,19 +194,20 @@ class Pool(
     suspend fun acquire(label: String = "", waitSeconds: Double = 120.0): Lease {
         if (closed) throw PoolException("pool is shutting down")
         val deadline = now() + maxOf(0.0, waitSeconds)
-        val bootPort: Int
+        val reserved: Slot
         waitingCount.incrementAndGet()
         try {
             while (true) {
                 val seen: Long
-                val port: Int? = lock.withLock {
+                val slot: Slot? = lock.withLock {
+                    if (closed) throw PoolException("pool is shutting down")
                     seen = changes.value
                     val idle = slots.values.filter { it.state == SlotState.IDLE }.minByOrNull { it.port }
                     if (idle != null) return newLease(idle, label)
-                    freePort()?.also { slots[it] = Slot(it, SlotState.BOOTING) }
+                    freePort()?.let { port -> Slot(port, SlotState.BOOTING).also { slots[port] = it } }
                 }
-                if (port != null) {
-                    bootPort = port
+                if (slot != null) {
+                    reserved = slot
                     break // boot it ourselves, outside the lock
                 }
                 val remaining = deadline - now()
@@ -168,17 +224,33 @@ class Pool(
         }
 
         val instance = try {
-            backend.boot(bootPort)
+            backend.boot(reserved.port)
         } catch (e: Throwable) {
-            lock.withLock { slots.remove(bootPort) }
-            signalChange()
+            unreserve(reserved)
             throw e
         }
-        return lock.withLock {
-            val slot = slots.getValue(bootPort)
-            slot.instance = instance
-            newLease(slot, label)
+        // Publish the emulator only if the pool still holds our reservation (close() may have run).
+        val lease = cleanup {
+            lock.withLock {
+                if (!closed && slots[reserved.port] === reserved) {
+                    reserved.instance = instance
+                    newLease(reserved, label)
+                } else {
+                    null
+                }
+            }
         }
+        if (lease == null) {
+            stopQuietly(instance)
+            throw PoolException("pool is shutting down")
+        }
+        return lease
+    }
+
+    /** Gives back a slot reserved for a boot that failed or was cancelled, so it frees capacity. */
+    private suspend fun unreserve(slot: Slot) = cleanup {
+        lock.withLock { slots.remove(slot.port, slot) }
+        signalChange()
     }
 
     /** The lease and its emulator, if both are still valid. Counts as activity on the lease. */
@@ -188,14 +260,15 @@ class Pool(
                 "without a tool call; call acquire_device again.",
         )
         val slot = slots[lease.port]
-        val instance = slot?.instance
-        if (instance == null || !backend.isAlive(instance)) {
-            leases.remove(leaseId)
-            if (slot != null) slots.remove(lease.port)
-            leaseEnded(leaseId)
+        if (slot == null || slot.lease !== lease || !backend.isAlive(lease.instance)) {
+            // Only forget what we looked at: the port may already hold a replacement emulator.
+            lease.end()
+            if (leases.remove(leaseId, lease)) leaseEnded(leaseId)
+            if (slot != null && slot.lease === lease) slots.remove(lease.port, slot)
+            signalChange() // capacity freed: wake waiting agents
             throw LeaseException("the emulator behind this lease crashed; call acquire_device again.")
         }
-        lease.lastSeen = now()
+        if (!lease.renew()) throw LeaseException("lease '$leaseId' expired; call acquire_device again.")
         return lease
     }
 
@@ -205,9 +278,29 @@ class Pool(
     /** Gives a device back. By default it is reset to the clean snapshot before the next agent gets it. */
     suspend fun release(leaseId: String, reset: Boolean = config.resetOnRelease) {
         lock.withLock {
-            val lease = leases.remove(leaseId) ?: throw LeaseException("unknown or expired lease '$leaseId'")
-            leaseEnded(leaseId)
-            val slot = slots[lease.port] ?: return
+            val lease = leases[leaseId] ?: throw LeaseException("unknown or expired lease '$leaseId'")
+            endLease(lease, reset)
+        }
+        log.info("released $leaseId (reset=$reset)")
+    }
+
+    /** Takes back a lease that had no tool call for `lease_ttl_s`, unless it was renewed meanwhile. */
+    private suspend fun expire(leaseId: String) {
+        lock.withLock {
+            val lease = leases[leaseId] ?: return
+            if (!lease.expireIfIdle(config.leaseTtlSeconds)) return
+            log.info("lease $leaseId expired")
+            endLease(lease, reset = true)
+        }
+    }
+
+    /** Ends a lease and gives its slot back to the pool. Call with [lock] held. */
+    private fun endLease(lease: Lease, reset: Boolean) {
+        lease.end()
+        leases.remove(lease.id, lease)
+        leaseEnded(lease.id)
+        run {
+            val slot = slots[lease.port]?.takeIf { it.lease === lease } ?: return@run
             slot.lease = null
             if (reset) {
                 slot.state = SlotState.RESETTING
@@ -218,7 +311,6 @@ class Pool(
                 signalChange()
             }
         }
-        log.info("released $leaseId (reset=$reset)")
     }
 
     private fun newLease(slot: Slot, label: String): Lease {
@@ -247,6 +339,8 @@ class Pool(
     private suspend fun resetSlot(slot: Slot) {
         try {
             backend.reset(slot.instance!!)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e // the pool is closing: close() stops the emulator
         } catch (e: Exception) {
             // A broken device: throw it away, a fresh one will boot when needed.
             log.warning("reset of port ${slot.port} failed ($e); stopping it")
@@ -262,19 +356,32 @@ class Pool(
         signalChange()
     }
 
-    private suspend fun drop(slot: Slot) {
-        lock.withLock {
-            if (slots[slot.port] === slot) slots.remove(slot.port)
-            slot.lease?.let { if (leases.remove(it.id) != null) leaseEnded(it.id) }
+    /** Stops a slot's emulator and frees the slot, ending its lease if it has one. */
+    private suspend fun drop(slot: Slot) = cleanup {
+        val claimed = lock.withLock { claimForStop(slot) }
+        if (claimed) stopClaimed(slot)
+    }
+
+    /**
+     * Marks a slot STOPPING so nobody leases it any more; false if it changed hands already.
+     * The slot keeps its port (and its place in [capacity]) until its emulator has exited.
+     * Call with [lock] held.
+     */
+    private fun claimForStop(slot: Slot): Boolean {
+        if (slots[slot.port] !== slot || slot.state == SlotState.STOPPING) return false
+        slot.state = SlotState.STOPPING
+        slot.lease?.let { lease ->
+            lease.end()
+            if (leases.remove(lease.id, lease)) leaseEnded(lease.id)
         }
+        slot.lease = null
+        return true
+    }
+
+    private suspend fun stopClaimed(slot: Slot) = cleanup {
+        slot.instance?.let { stopQuietly(it) }
+        lock.withLock { slots.remove(slot.port, slot) }
         signalChange()
-        slot.instance?.let { instance ->
-            try {
-                backend.stop(instance)
-            } catch (e: Exception) {
-                log.warning("stop of port ${slot.port} failed: $e")
-            }
-        }
     }
 
     // ---- Warm pool
@@ -285,37 +392,37 @@ class Pool(
             var ready = slots.values.count {
                 it.state == SlotState.IDLE || it.state == SlotState.RESETTING || (it.state == SlotState.BOOTING && it.warm)
             }
+            if (closed) return
             buildList {
                 while (ready < minWarm) {
                     val port = freePort() ?: break
-                    slots[port] = Slot(port, SlotState.BOOTING, warm = true)
-                    add(port)
+                    add(Slot(port, SlotState.BOOTING, warm = true).also { slots[port] = it })
                     ready++
                 }
             }
         }
-        for (port in toBoot) scope.launch { warmBoot(port) }
+        for (slot in toBoot) scope.launch { warmBoot(slot) }
     }
 
-    private suspend fun warmBoot(port: Int) {
+    private suspend fun warmBoot(slot: Slot) {
         val instance = try {
-            backend.boot(port)
-        } catch (e: Exception) {
-            log.severe("warm boot on port $port failed: $e")
-            lock.withLock { slots.remove(port) }
-            signalChange()
+            backend.boot(slot.port)
+        } catch (e: Throwable) {
+            if (e !is kotlinx.coroutines.CancellationException) log.severe("warm boot on port ${slot.port} failed: $e")
+            unreserve(slot)
+            if (e is kotlinx.coroutines.CancellationException) throw e
             return
         }
-        val slot = lock.withLock { slots[port] }
-        if (slot == null) { // the pool was closed meanwhile
-            backend.stop(instance)
-            return
+        val published = cleanup {
+            lock.withLock {
+                if (closed || slots[slot.port] !== slot) return@withLock false
+                slot.instance = instance
+                slot.state = SlotState.IDLE
+                slot.idleSince = now()
+                true
+            }
         }
-        lock.withLock {
-            slot.instance = instance
-            slot.state = SlotState.IDLE
-            slot.idleSince = now()
-        }
+        if (!published) stopQuietly(instance) // the pool was closed meanwhile
         signalChange()
     }
 
@@ -324,15 +431,9 @@ class Pool(
     /** Takes back expired leases, forgets crashed emulators, stops idle extras, refills the warm pool. */
     suspend fun reapOnce() {
         val time = now()
+        // A first, lock-free look; expire() checks again atomically.
         val expired = leases.values.filter { time - it.lastSeen >= config.leaseTtlSeconds }.map { it.id }
-        for (id in expired) {
-            log.info("lease $id expired")
-            try {
-                release(id, reset = true)
-            } catch (e: LeaseException) {
-                // Released meanwhile.
-            }
-        }
+        for (id in expired) expire(id)
 
         val (dead, idleExtra) = lock.withLock {
             val dead = slots.values.filter {
@@ -351,15 +452,16 @@ class Pool(
                     }
                 }
             }
-            dead to idleExtra
+            // Claimed now, under the lock, so that no agent can lease them before they stop.
+            dead.filter { claimForStop(it) } to idleExtra.filter { claimForStop(it) }
         }
         for (slot in dead) {
             log.warning("emulator on port ${slot.port} died")
-            drop(slot)
+            stopClaimed(slot)
         }
         for (slot in idleExtra) {
             log.info("stopping idle emulator on port ${slot.port} to free RAM")
-            drop(slot)
+            stopClaimed(slot)
         }
         ensureWarm()
     }

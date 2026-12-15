@@ -1,5 +1,12 @@
 package pouledroid
 
+import io.ktor.utils.io.jvm.javaio.toByteReadChannel
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.sse.SSE
@@ -24,7 +31,31 @@ class ServerException(message: String) : PouledroidException(message)
  * PouledroidClient.connect("http://127.0.0.1:8765/mcp").use { it.runTestPlan(listOf("login")) }
  * ```
  */
-class PouledroidClient private constructor(private val http: HttpClient, private val client: Client) : AutoCloseable {
+class PouledroidClient private constructor(
+    private val http: HttpClient,
+    private val client: Client,
+    private val url: String,
+    private val token: String,
+) : AutoCloseable {
+    /**
+     * Uploads an APK to the server (`POST /apks`, streamed: any size up to 512 MB) and returns
+     * its path there, for `apk_server_path`. MCP requests themselves are limited to 4 MiB.
+     */
+    suspend fun uploadApk(apk: java.nio.file.Path): String {
+        val uploadUrl = java.net.URI(url).resolve("/apks").toString()
+        val response = http.post(uploadUrl) {
+            if (token.isNotEmpty()) header(HttpHeaders.Authorization, "Bearer $token")
+            setBody(object : io.ktor.http.content.OutgoingContent.ReadChannelContent() {
+                override val contentLength = java.nio.file.Files.size(apk)
+                override val contentType = io.ktor.http.ContentType.Application.OctetStream
+                override fun readFrom(): io.ktor.utils.io.ByteReadChannel = java.nio.file.Files.newInputStream(apk).toByteReadChannel()
+            })
+        }
+        val text = response.bodyAsText()
+        if (!response.status.isSuccess()) throw ServerException("APK upload to $uploadUrl failed: HTTP ${response.status.value} $text")
+        return Json.parseToJsonElement(text).jsonObject.getValue("server_path").jsonPrimitive.content
+    }
+
     /** Calls a tool and returns its text; throws [ServerException] if the tool failed. */
     suspend fun call(tool: String, args: Map<String, Any?> = emptyMap()): String {
         val result = client.callTool(
@@ -65,7 +96,7 @@ class PouledroidClient private constructor(private val http: HttpClient, private
                 http.close()
                 throw e
             }
-            return PouledroidClient(http, client)
+            return PouledroidClient(http, client, url, token)
         }
     }
 }

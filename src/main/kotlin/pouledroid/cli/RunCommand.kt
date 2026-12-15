@@ -18,17 +18,15 @@ import pouledroid.ServerException
 import pouledroid.journeys.PlanReport
 import pouledroid.server.LOCAL_HOSTS
 import java.net.URI
-import java.util.Base64
 import kotlin.io.path.Path
 import kotlin.io.path.exists
-import kotlin.io.path.readBytes
 
 /** How to hand the APK to the server: as a URL, as a path when the server is this machine, else uploaded. */
-fun apkArgs(apk: String?, serverUrl: String): Map<String, String> = when {
+suspend fun apkArgs(apk: String?, serverUrl: String, client: PouledroidClient): Map<String, String> = when {
     apk == null -> emptyMap()
     apk.startsWith("http://") || apk.startsWith("https://") -> mapOf("apk_url" to apk)
     URI(serverUrl).host in LOCAL_HOSTS -> mapOf("apk_server_path" to Path(apk).toAbsolutePath().toString())
-    else -> mapOf("apk_base64" to Base64.getEncoder().encodeToString(Path(apk).readBytes()))
+    else -> mapOf("apk_server_path" to client.uploadApk(Path(apk)))
 }
 
 /** `pouledroid run`: replays saved journeys on the pool, without any AI. Made for CI. */
@@ -60,7 +58,7 @@ class RunCommand : CliktCommand(name = "run") {
                 PouledroidClient.connect(url, token ?: config.token).use { client ->
                     val names = journeys.ifEmpty { client.journeyNames() }
                     if (names.isEmpty()) throw ServerException("no journeys saved on the server")
-                    client.runTestPlan(names, mapOf("params" to params, "parallel" to parallel, "wait_seconds" to wait) + apkArgs(apk, url))
+                    client.runTestPlan(names, mapOf("params" to params, "parallel" to parallel, "wait_seconds" to wait) + apkArgs(apk, url, client))
                 }
             }
         } catch (e: ServerException) {

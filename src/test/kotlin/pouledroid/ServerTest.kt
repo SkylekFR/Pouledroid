@@ -97,4 +97,34 @@ class ServerTest {
     fun `a wrong token is rejected`() {
         assertFails { runBlocking { TestClient.connect(server.url, token = "wrong").use { it.toolDescriptions() } } }
     }
+
+    @Test
+    fun `big APKs are uploaded outside MCP, then installed by server path`() = runBlocking<Unit> {
+        val apk = kotlin.io.path.createTempFile("big", ".apk")
+        val bytes = ByteArray(6 * 1024 * 1024) { it.toByte() } // more than MCP's 4 MiB request limit
+        java.nio.file.Files.write(apk, bytes)
+
+        val anonymous = HttpRequest.newBuilder(URI("${server.url}/apks")).POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build()
+        assertEquals(401, HttpClient.newHttpClient().send(anonymous, HttpResponse.BodyHandlers.ofString()).statusCode())
+
+        val serverPath = PouledroidClient.connect("${server.url}/mcp", TOKEN).use { it.uploadApk(apk) }
+        assertTrue(serverPath.startsWith(tmp.resolve("uploads").toString()), serverPath)
+        assertTrue(bytes.contentEquals(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(serverPath))))
+
+        TestClient.connect(server.url, token = TOKEN).use { c ->
+            val lease = c.call("acquire_device", mapOf("label" to "a")).json["lease_id"]!!.jsonPrimitive.content
+            val installed = c.call("install_apk", mapOf("lease_id" to lease, "server_path" to serverPath))
+            assertFalse(installed.isError, installed.text)
+        }
+    }
+
+    @Test
+    fun `file and network failures reach the agent with their reason`() = runBlocking<Unit> {
+        TestClient.connect(server.url, token = TOKEN).use { c ->
+            val lease = c.call("acquire_device", mapOf("label" to "a")).json["lease_id"]!!.jsonPrimitive.content
+            val answer = c.call("install_apk", mapOf("lease_id" to lease, "url" to "http://127.0.0.1:1/app.apk"))
+            assertTrue(answer.isError)
+            assertContains(answer.text, "download of http://127.0.0.1:1/app.apk failed")
+        }
+    }
 }

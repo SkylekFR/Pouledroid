@@ -1,9 +1,13 @@
 package pouledroid
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import pouledroid.domain.Device
 import pouledroid.domain.JourneyException
+import pouledroid.domain.StepFailedException
+import java.io.IOException
+import java.io.InputStream
 import java.net.ProxySelector
 import java.net.URI
 import java.net.http.HttpClient
@@ -14,7 +18,11 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.Base64
 import kotlin.io.path.Path
+import kotlin.io.path.createDirectories
+import kotlin.io.path.deleteIfExists
 import kotlin.io.path.deleteRecursively
+import kotlin.io.path.getLastModifiedTime
+import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.div
 import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
@@ -58,7 +66,7 @@ class ApkInstaller(workDir: Path? = null) {
         try {
             return device.install(materialize(source, temp), grantPermissions)
         } finally {
-            withContext(Dispatchers.IO) { temp.deleteRecursively() }
+            withContext(NonCancellable + Dispatchers.IO) { temp.deleteRecursively() } // even when cancelled
         }
     }
 
@@ -80,24 +88,88 @@ class ApkInstaller(workDir: Path? = null) {
         }
     }
 
+    /**
+     * Downloads an APK. Network failures are step failures (a journey's `install` step then
+     * reports FAIL like any other step). The whole download, body included, has a deadline:
+     * a server that stalls after its headers cannot hang a test plan.
+     */
     private fun download(url: String, destination: Path) {
         val client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
             .proxy(ProxySelector.getDefault()).connectTimeout(Duration.ofSeconds(30)).build()
         val request = HttpRequest.newBuilder(URI(url)).timeout(Duration.ofMinutes(5)).build()
-        val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
-        if (response.statusCode() != 200) throw JourneyException("download of $url failed: HTTP ${response.statusCode()}")
-        response.body().use { input ->
-            destination.outputStream().use { output ->
-                val buffer = ByteArray(1 shl 20)
-                var total = 0L
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    total += read
-                    if (total > MAX_APK_BYTES) throw JourneyException("APK larger than 512 MB")
-                    output.write(buffer, 0, read)
+        val deadline = System.nanoTime() + DOWNLOAD_DEADLINE.toNanos()
+        try {
+            val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            response.body().use { input ->
+                if (response.statusCode() != 200) throw StepFailedException("download of $url failed: HTTP ${response.statusCode()}")
+                // Closing the stream from a watchdog unblocks a read() that waits forever.
+                val watchdog = java.util.Timer(true).apply {
+                    schedule(object : java.util.TimerTask() {
+                        override fun run() {
+                            runCatching { input.close() }
+                        }
+                    }, DOWNLOAD_DEADLINE.toMillis())
+                }
+                try {
+                    copyLimited(input, destination)
+                } catch (e: IOException) {
+                    if (System.nanoTime() >= deadline) {
+                        throw StepFailedException("download of $url took longer than ${DOWNLOAD_DEADLINE.toMinutes()} minutes")
+                    }
+                    throw e
+                } finally {
+                    watchdog.cancel()
                 }
             }
+        } catch (e: IOException) {
+            throw StepFailedException("download of $url failed: ${e.javaClass.simpleName}: ${e.message}")
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw StepFailedException("download of $url was interrupted")
+        }
+    }
+}
+
+/** Copies at most [MAX_APK_BYTES] from [input] to [destination]. */
+internal fun copyLimited(input: InputStream, destination: Path) {
+    destination.outputStream().use { output ->
+        val buffer = ByteArray(1 shl 20)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > MAX_APK_BYTES) throw JourneyException("APK larger than ${MAX_APK_BYTES / (1024 * 1024)} MB")
+            output.write(buffer, 0, read)
+        }
+    }
+}
+
+private val DOWNLOAD_DEADLINE: Duration = Duration.ofMinutes(10)
+
+/**
+ * APKs uploaded to the server over HTTP (`POST /apks`), for builds too big to send inside an
+ * MCP request as base64. Each upload gets a random file name; uploads older than a day are deleted.
+ */
+class ApkUploads(private val dir: Path) {
+    /** Saves an upload and returns its path on the server, for `apk_server_path` / `server_path`. */
+    suspend fun save(input: InputStream): Path = withContext(Dispatchers.IO) {
+        dir.createDirectories()
+        prune()
+        val file = dir / "${java.util.UUID.randomUUID()}.apk"
+        try {
+            copyLimited(input, file)
+        } catch (e: Throwable) {
+            file.deleteIfExists()
+            throw e
+        }
+        file
+    }
+
+    private fun prune() {
+        val cutoff = System.currentTimeMillis() - Duration.ofDays(1).toMillis()
+        for (old in dir.listDirectoryEntries("*.apk")) {
+            runCatching { if (old.getLastModifiedTime().toMillis() < cutoff) old.deleteIfExists() }
         }
     }
 }

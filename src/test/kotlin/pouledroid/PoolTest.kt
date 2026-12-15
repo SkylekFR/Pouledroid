@@ -153,4 +153,54 @@ class PoolTest {
         assertFailsWith<PoolBusyException> { pool.acquire("c", waitSeconds = 0.05) }
         pool.close()
     }
+
+    @Test
+    fun `a lease renewed by a tool call is not taken back`() = runBlocking<Unit> {
+        val (pool, backend) = makePool(capacity = 1, config = Config(leaseTtlSeconds = 1))
+        val lease = pool.acquire("a")
+        delay(1100)
+        pool.get(lease.id) // a tool call, just in time
+        pool.reapOnce()
+        assertEquals(lease, pool.get(lease.id))
+        assertEquals(0, backend.resets)
+        pool.close()
+    }
+
+    @Test
+    fun `closing the pool wakes waiting agents`() = runBlocking<Unit> {
+        val (pool, _) = makePool(capacity = 1)
+        pool.acquire("a")
+        val waiter = async { runCatching { pool.acquire("b", waitSeconds = 30.0) } }
+        delay(50)
+        val elapsed = measureTime { pool.close() }
+        val result = withTimeout(2000) { waiter.await() }
+        assertTrue(result.exceptionOrNull() is pouledroid.domain.PoolException, "$result")
+        assertTrue(elapsed.inWholeSeconds < 5)
+    }
+
+    @Test
+    fun `a cancelled boot gives its place back`() = runBlocking<Unit> {
+        val backend = FakeBackend(bootDelayMillis = 10_000)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        val agent = launch { pool.acquire("a") }
+        delay(50)
+        assertEquals(1, pool.status().emulators.size) // booting
+        agent.cancel()
+        agent.join()
+        assertEquals(0, pool.status().emulators.size)
+        pool.close()
+    }
+
+    @Test
+    fun `an emulator that finishes booting after close is stopped`() = runBlocking<Unit> {
+        val backend = FakeBackend(bootDelayMillis = 300)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        val agent = async { runCatching { pool.acquire("a") } }
+        delay(50)
+        pool.close()
+        val result = withTimeout(2000) { agent.await() }
+        assertTrue(result.exceptionOrNull() is pouledroid.domain.PoolException, "$result")
+        assertEquals(1, backend.booted)
+        assertEquals(1, backend.stopped)
+    }
 }

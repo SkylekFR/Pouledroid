@@ -13,7 +13,9 @@ fun ToolRegistry.appTools(app: AppContext) {
     tool(
         "install_apk",
         """Install an APK from exactly one source: server_path (file on the pouledroid server,
-        e.g. a shared build directory), url (http/https download), or base64_data (the APK bytes).""",
+        e.g. a shared build directory), url (http/https download), or base64_data (the APK bytes,
+        up to about 3 MB). For a bigger local APK, POST its bytes to the server's /apks endpoint
+        (same token) and pass the server_path it returns.""",
         string("lease_id"),
         string("server_path", optional = true),
         string("url", optional = true),
