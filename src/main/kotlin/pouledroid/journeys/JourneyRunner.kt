@@ -1,9 +1,11 @@
 package pouledroid.journeys
 
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import pouledroid.domain.DeviceException
 import pouledroid.domain.PouledroidException
+import pouledroid.domain.StepFailedException
 import pouledroid.domain.describeScreen
 import java.nio.file.Files
 import java.nio.file.Path
@@ -23,14 +25,31 @@ class StepExecutor(val context: StepContext) {
         if (override != null) return override
         val action = Actions.of(step)!!
         val inner = (step[action.name] as? Map<*, *>)?.get("timeout")
-        val value = step["timeout"] ?: inner ?: return action.defaultTimeoutSeconds
+        val value = step["timeout"] ?: inner ?: return action.defaultTimeout(step[action.name])
         return value.toString().toDoubleOrNull() ?: throw pouledroid.domain.JourneyException("timeout must be a number of seconds, got '$value'")
     }
 
+    /**
+     * Runs the step, and fails it if it outlasts its timeout. Actions use the timeout for their
+     * waits and end with a precise message; the hard limit, a bit later, catches the rest: a
+     * `sleep` longer than its timeout, a screen dump or a device command that hangs.
+     */
     suspend fun execute(step: Step, timeoutSeconds: Double? = null) {
         Actions.validate(step)
         val action = Actions.of(step)!!
-        action.run(context, step[action.name], timeoutFor(step, timeoutSeconds))
+        val timeout = timeoutFor(step, timeoutSeconds)
+        withTimeoutOrNull(hardLimitMillis(timeout)) {
+            action.run(context, step[action.name], timeout)
+            true
+        } ?: throw StepFailedException("${action.name} did not finish within its ${seconds(timeout)}s timeout")
+    }
+
+    companion object {
+        /** The timeout plus a grace period, so an action that keeps its own deadline ends with its own message. */
+        fun hardLimitMillis(timeoutSeconds: Double): Long =
+            ((timeoutSeconds + maxOf(GRACE_SECONDS, timeoutSeconds / 2)) * 1000).toLong()
+
+        private const val GRACE_SECONDS = 2.0
     }
 }
 

@@ -6,10 +6,20 @@ import pouledroid.domain.JourneyException
 typealias Step = Map<String, Any?>
 
 private val NAME = Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
-private val PARAMETER = Regex("""\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}""")
+private val PARAMETER_NAME = "[A-Za-z_][A-Za-z0-9_]*"
+private val PARAMETER = Regex("""\{\{\s*($PARAMETER_NAME)\s*}}""")
+
+fun isJourneyName(name: String) = NAME.matches(name)
 
 fun validateJourneyName(name: String) {
-    if (!NAME.matches(name)) throw JourneyException("invalid journey name '$name': use letters, digits, '.', '_', '-'")
+    if (!isJourneyName(name)) throw JourneyException("invalid journey name '$name': use letters, digits, '.', '_', '-'")
+}
+
+/** Only names that a `{{placeholder}}` can hold: "user-email" would be saved but never filled. */
+fun validateParameterName(name: String) {
+    if (!Regex(PARAMETER_NAME).matches(name)) {
+        throw JourneyException("invalid parameter name '$name': use letters, digits and '_', not starting with a digit")
+    }
 }
 
 /**
@@ -28,6 +38,7 @@ data class Journey(
      */
     fun validate() {
         validateJourneyName(name)
+        params.keys.forEach(::validateParameterName)
         if (steps.isEmpty()) throw JourneyException("a journey needs at least one step")
         steps.forEachIndexed { i, step -> Actions.validate(step, i + 1, allowPlaceholders = true) }
     }
@@ -114,6 +125,7 @@ fun hasPlaceholder(value: Any?): Boolean = when (value) {
  * When several values match at the same place, the longest wins.
  */
 fun parametrize(value: Any?, params: Map<String, String>): Any? {
+    params.keys.forEach(::validateParameterName)
     val byLiteral = linkedMapOf<String, String>()
     params.entries.filter { it.value.isNotEmpty() }.sortedByDescending { it.value.length }
         .forEach { (name, literal) -> byLiteral.putIfAbsent(literal, name) }

@@ -94,22 +94,24 @@ fun ToolRegistry.journeyTools(app: AppContext) {
 
     tool(
         "list_journeys",
-        """List saved journeys with their description, parameters and step count, one per line.
-        format="names" returns only their names, as a JSON array (used by `pouledroid run`).""",
+        """List saved journeys with their description, parameters and step count, one per line;
+        files that do not load are listed with the reason. format="names" returns every saved
+        name as a JSON array, broken ones included (used by `pouledroid run`).""",
         string("format", default = "text", choices = listOf("text", "names")),
     ) { args ->
-        val journeys = app.store.list()
         if (args.string("format") == "names") {
-            return@tool text(Json.encodeToString(ListSerializer(String.serializer()), journeys.map { it.name }))
+            // Broken journeys too: `pouledroid run` must report them, not skip them.
+            return@tool text(Json.encodeToString(ListSerializer(String.serializer()), app.store.names()))
         }
-        if (journeys.isEmpty()) return@tool text("no journeys yet")
-        text(
-            journeys.joinToString("\n") { j ->
-                "${j.name}: ${j.steps.size} steps" +
-                    (if (j.params.isNotEmpty()) ", params ${j.params.keys.sorted()}" else "") +
-                    if (j.description.isNotBlank()) " - ${oneLine(j.description)}" else ""
-            },
-        )
+        val journeys = app.store.list()
+        val problems = app.store.problems()
+        if (journeys.isEmpty() && problems.isEmpty()) return@tool text("no journeys yet")
+        val lines = journeys.map { j ->
+            "${j.name}: ${j.steps.size} steps" +
+                (if (j.params.isNotEmpty()) ", params ${j.params.keys.sorted()}" else "") +
+                if (j.description.isNotBlank()) " - ${oneLine(j.description)}" else ""
+        } + problems.map { (name, error) -> "$name: BROKEN - ${oneLine(error)}" }
+        text(lines.joinToString("\n"))
     }
 
     tool("get_journey", "Return a journey's YAML, e.g. to repair a failing step with save_journey.", string("name")) { args ->

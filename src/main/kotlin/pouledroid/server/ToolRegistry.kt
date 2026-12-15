@@ -54,6 +54,15 @@ fun stringMap(name: String, description: String = "") = Param(name, ParamType.ST
 
 /** The arguments of one tool call, with the declared defaults filled in. */
 class Args(private val values: JsonObject, private val params: Map<String, Param>) {
+    init {
+        // The MCP SDK does not check the schema's "enum": a value outside the choices would run anyway.
+        for (param in params.values) {
+            val choices = param.choices ?: continue
+            val value = stringOrNull(param.name) ?: continue
+            if (value !in choices) throw JourneyException("${param.name} must be one of ${choices.joinToString(", ")}, got '$value'")
+        }
+    }
+
     private fun raw(name: String): JsonElement? = values[name]?.takeIf { it !is JsonNull }
 
     private fun primitive(name: String): JsonPrimitive? {
