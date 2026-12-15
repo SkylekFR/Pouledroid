@@ -61,9 +61,20 @@ SVC_USER=pouledroid
 # Each profile has its own AVD and snapshot: switching profile keeps the other one on disk.
 # A rerun without --profile keeps the profile already configured.
 PROFILE_GIVEN=$PROFILE; MEMORY_GIVEN=$MEMORY
-[[ -z $PROFILE && -f $CONF ]] && PROFILE=$(sed -n 's/^profile[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF")
+# The value of a top-level key of the config: a TOML basic or literal string, or a bare
+# number ("light", 'light', 1536), with any indentation and a trailing comment.
+conf_value() {
+  sed -En "/^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=[[:space:]]*(\"([^\"]*)\"|'([^']*)'|([0-9]+)).*/{s//\2\3\4/p;q}" "$CONF"
+}
+# Whether the config declares that key at all, whatever its value.
+conf_has() { grep -Eq "^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=" "$CONF"; }
+if [[ -z $PROFILE && -f $CONF ]] && conf_has profile; then
+  PROFILE=$(conf_value profile)
+  # Never guess: the server would load a profile other than the one set up here.
+  [[ -n $PROFILE ]] || { echo "cannot read the profile of $CONF: give --profile standard or --profile light" >&2; exit 2; }
+fi
 # ...and the RAM already configured, unless --profile or --memory says otherwise.
-[[ -z $PROFILE_GIVEN && -z $MEMORY && -f $CONF ]] && MEMORY=$(sed -n 's/^memory_mb[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' "$CONF")
+[[ -z $PROFILE_GIVEN && -z $MEMORY && -f $CONF ]] && MEMORY=$(conf_value memory_mb)
 PROFILE=${PROFILE:-standard}
 LCD=""
 case "$PROFILE" in
@@ -72,9 +83,9 @@ case "$PROFILE" in
   *) echo "unknown profile: $PROFILE (use standard or light)" >&2; exit 2;;
 esac
 VARIANT=${VARIANT:-google_apis}
-# ATD images don't exist for every API level: fall back to older ones (same rule as `pouledroid local`).
+# ATD images don't exist for every API level: without an explicit --api, fall back to older
+# ones when an image does not exist (same rule as `pouledroid local`).
 APIS=${API:-34}
-# ATD images don't exist for every API: without an explicit --api, try older ones too.
 if [[ -z $API && $VARIANT == *_atd ]]; then APIS=$(seq 34 -1 30 | tr '\n' ' '); fi
 
 say()  { printf '\n\033[1;32m==>\033[0m %s\n' "$*"; }
@@ -176,10 +187,20 @@ if [[ ! -f $AVD_HOME/$AVD_NAME.ini ]]; then
   for api in $APIS; do
     candidate="system-images;android-${api};${VARIANT};${ABI}"
     say "Installing $candidate (it takes about 4 GB on disk, be patient)"
-    if "$SDKMANAGER" --sdk_root="$SDK" --install "$candidate" >/dev/null; then IMAGE=$candidate; break; fi
-    warn "$candidate could not be installed"
+    rc=0; out=$("$SDKMANAGER" --sdk_root="$SDK" --install "$candidate" 2>&1) || rc=$?
+    # Only an image that does not exist moves on to an older API level; a failed
+    # download or a full disk is an error, not a reason to take another image.
+    if grep -q "Failed to find package" <<<"$out"; then
+      warn "$candidate does not exist"
+      continue
+    fi
+    if [[ $rc -ne 0 || ! -d $SDK/system-images/android-${api}/${VARIANT}/${ABI} ]]; then
+      printf '%s\n' "$out" | tail -n 20 >&2
+      die "$candidate could not be installed"
+    fi
+    IMAGE=$candidate; break
   done
-  [[ -n $IMAGE ]] || die "no system image could be installed (tried API $APIS, variant $VARIANT)"
+  [[ -n $IMAGE ]] || die "no system image exists for API $APIS, variant $VARIANT"
   say "Creating AVD $AVD_NAME ($IMAGE)"
   echo no | "$AVDMANAGER" create avd -n "$AVD_NAME" -k "$IMAGE" -d pixel_6 --force >/dev/null
 fi
@@ -269,7 +290,7 @@ screenshot_max_side = 1280
 EOF
 else
   # Keep the token and any edits; follow a new --profile or --memory.
-  setconf() { if grep -Eq "^$1[[:space:]]*=" "$CONF"; then sed -Ei "s|^$1[[:space:]]*=.*|$1 = $2|" "$CONF"; else echo "$1 = $2" >> "$CONF"; fi; }
+  setconf() { if conf_has "$1"; then sed -Ei "s|^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=.*|$1 = $2|" "$CONF"; else echo "$1 = $2" >> "$CONF"; fi; }
   if [[ -n $PROFILE_GIVEN ]]; then setconf profile "\"$PROFILE\""; setconf avd_name "\"$AVD_NAME\""; fi
   if [[ -n $PROFILE_GIVEN || -n $MEMORY_GIVEN ]]; then setconf memory_mb "$MEMORY"; fi
 fi

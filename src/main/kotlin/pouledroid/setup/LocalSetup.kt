@@ -10,6 +10,7 @@ import pouledroid.android.SdkCommandRunner
 import pouledroid.android.httpDownload
 import pouledroid.android.runSdkCommand
 import pouledroid.android.systemImage
+import pouledroid.domain.SetupException
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.div
@@ -77,25 +78,25 @@ private fun installMissing(sdk: AndroidSdk, missing: List<String>) {
 }
 
 /**
- * Installs the first of [images] that sdkmanager can install (ATD images don't exist for every API
- * level on every processor) and returns it. Already installed images are taken as they are.
+ * Installs the first of [images] that exists, in their order, and returns it. An image already
+ * installed is taken without a download. Only an image that sdkmanager does not know moves on
+ * to the next one (ATD images don't exist for every API level on every processor): any other
+ * failure, such as a download, a timeout or a full disk, is thrown as it is.
  */
 fun installFirstAvailable(sdk: AndroidSdk, images: List<String>): String {
-    images.firstOrNull { sdk.missingPackages(it).none { p -> p == it } }?.let {
-        installMissing(sdk, sdk.missingPackages(it))
-        return it
-    }
-    var failure: pouledroid.domain.SetupException? = null
     for (image in images) {
-        try {
+        val unavailable = try {
             installMissing(sdk, sdk.missingPackages(image))
-            return image
-        } catch (e: pouledroid.domain.SetupException) {
-            failure = e
-            if (image != images.last()) say("$image could not be installed, trying the next one")
+            // sdkmanager can warn about an unknown package and still exit with 0.
+            image in sdk.missingPackages(image)
+        } catch (e: SetupException) {
+            if ("Failed to find package '$image'" !in e.message.orEmpty()) throw e
+            true
         }
+        if (!unavailable) return image
+        if (image != images.last()) say("$image does not exist, trying the next one")
     }
-    throw failure!!
+    throw SetupException("no system image exists among ${images.joinToString(", ")}")
 }
 
 /**
@@ -127,7 +128,7 @@ suspend fun localSetup(
 
     val sdk = AndroidSdk(
         config.sdkRoot, config.avdHome,
-        javaHome ?: throw pouledroid.domain.SetupException("Java 17+ is needed for the Android SDK tools: set JAVA_HOME."),
+        javaHome ?: throw SetupException("Java 17+ is needed for the Android SDK tools: set JAVA_HOME."),
         runner, downloader,
     )
     say("Android SDK: ${sdk.root}")

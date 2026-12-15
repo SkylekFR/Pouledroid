@@ -35,6 +35,8 @@ class SetupHarness(val tmp: Path) {
     val calls = mutableListOf<List<String>>()
     /** Packages that sdkmanager pretends not to know. */
     val unavailable = mutableSetOf<String>()
+    /** Packages that exist but whose installation fails, as a broken download would. */
+    val failing = mutableSetOf<String>()
     val downloads = mutableListOf<String>()
     val home = tmp / "home"
 
@@ -49,6 +51,7 @@ class SetupHarness(val tmp: Path) {
     private val runner = SdkCommandRunner { command, environment, _, _ ->
         calls += command
         command.firstOrNull { it in unavailable }?.let { throw SetupException("sdkmanager --install failed: Failed to find package '$it'") }
+        command.firstOrNull { it in failing }?.let { throw SetupException("sdkmanager --install failed: Download interrupted: $it") }
         if ("sdkmanager" in command[0] && "--install" in command) {
             command.filter { it.startsWith("system-images;") }.forEach { sdk.resolve(it.replace(';', '/')).createDirectories() }
         }
@@ -142,6 +145,25 @@ class LocalSetupTest {
         val create = harness.calls.first { "avdmanager" in it[0] }
         assertTrue(create.contains(systemImageName(33, "aosp_atd")), create.toString())
         assertEquals("pouledroid-light", config.avdName)
+    }
+
+    @Test
+    fun `an installed older ATD image does not win over a newer one that exists`() = runTest {
+        (harness.sdk / "system-images" / "android-30" / "aosp_atd" / Platform.systemImageAbi()).createDirectories()
+        harness.setup(LocalOptions(EmulatorProfile.LIGHT, variant = "aosp_atd", sdk = harness.sdk))
+        val create = harness.calls.first { "avdmanager" in it[0] }
+        assertTrue(create.contains(systemImageName(34, "aosp_atd")), create.toString())
+    }
+
+    @Test
+    fun `a failed install of an image that exists is an error, not a fallback`() = runTest {
+        harness.failing += systemImageName(34, "aosp_atd")
+        val error = assertFailsWith<SetupException> {
+            harness.setup(LocalOptions(EmulatorProfile.LIGHT, variant = "aosp_atd", sdk = harness.sdk))
+        }
+        assertContains(error.message!!, "Download interrupted")
+        assertTrue(harness.calls.none { call -> call.any { it.startsWith("system-images;android-33;") } }, "no older image tried")
+        assertTrue(harness.calls.none { "avdmanager" in it[0] }, "no AVD created")
     }
 
     @Test
