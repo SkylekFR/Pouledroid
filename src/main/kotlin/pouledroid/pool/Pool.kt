@@ -121,6 +121,7 @@ class Pool(
     suspend fun close() {
         closed = true
         scope.cancel()
+        scope.coroutineContext[kotlinx.coroutines.Job]?.join()
         val running = lock.withLock {
             val instances = slots.values.mapNotNull { it.instance }
             slots.clear()
