@@ -3,7 +3,7 @@
 **One command turns a Linux server into a shared pool of Android emulators that any AI agent can drive through MCP.**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/emupool/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install.sh | sudo bash
 ```
 
 Then, on each machine where your agents run:

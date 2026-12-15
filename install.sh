@@ -2,7 +2,7 @@
 # emupool installer: one command, from bare Linux server to a running MCP endpoint
 # serving a pool of Android emulators.
 #
-#   curl -fsSL https://raw.githubusercontent.com/<you>/emupool/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install.sh | sudo bash
 #   # or, from a clone:
 #   sudo ./install.sh [options]
 #
@@ -21,7 +21,7 @@ set -euo pipefail
 
 API=34; VARIANT=google_apis; MEMORY=2048; MAX=auto; WARM=1; PORT=8765; BIND=0.0.0.0
 KSM=0; SERVICE=1
-REPO="${EMUPOOL_REPO:-https://github.com/YOUR_GITHUB_USER/emupool.git}"
+REPO="${EMUPOOL_REPO:-https://github.com/SkylekFR/Pouledroid.git}"
 CMDLINE_TOOLS_VERSION="${CMDLINE_TOOLS_VERSION:-13114758}"
 
 while [[ $# -gt 0 ]]; do
