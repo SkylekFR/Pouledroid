@@ -65,6 +65,7 @@ class FakeBackend(
         delay(5)
         if (failReset) throw RuntimeException("boom")
         synchronized(this) { resets++ }
+        adbs.remove(instance.port) // like the clean snapshot: a fresh device
     }
 
     override suspend fun stop(instance: Instance) {

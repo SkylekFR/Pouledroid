@@ -27,7 +27,7 @@ class PoolTest {
     }
 
     @Test
-    fun `each agent gets its own device`() = runBlocking {
+    fun `each agent gets its own device`() = runBlocking<Unit> {
         val (pool, backend) = makePool(capacity = 3)
         val leases = (0 until 3).map { async { pool.acquire("agent-$it") } }.awaitAll()
         assertEquals(3, leases.map { it.serial }.toSet().size)
@@ -36,7 +36,7 @@ class PoolTest {
     }
 
     @Test
-    fun `extra agents wait, then reuse a reset device`() = runBlocking {
+    fun `extra agents wait, then reuse a reset device`() = runBlocking<Unit> {
         val (pool, backend) = makePool(capacity = 1)
         val first = pool.acquire("a")
         val second = async { pool.acquire("b", waitSeconds = 5.0) }
@@ -53,7 +53,7 @@ class PoolTest {
     }
 
     @Test
-    fun `busy after the wait times out`() = runBlocking {
+    fun `busy after the wait times out`() = runBlocking<Unit> {
         val (pool, _) = makePool(capacity = 1)
         pool.acquire("a")
         val elapsed = measureTime {
@@ -64,7 +64,7 @@ class PoolTest {
     }
 
     @Test
-    fun `an expired lease is taken back`() = runBlocking {
+    fun `an expired lease is taken back`() = runBlocking<Unit> {
         val (pool, _) = makePool(capacity = 1, config = Config(leaseTtlSeconds = 0))
         val lease = pool.acquire("forgetful agent")
         delay(10)
@@ -76,7 +76,7 @@ class PoolTest {
     }
 
     @Test
-    fun `idle emulators are stopped but warm ones are kept`() = runBlocking {
+    fun `idle emulators are stopped but warm ones are kept`() = runBlocking<Unit> {
         val (pool, backend) = makePool(capacity = 3, minWarm = 1, config = Config(idleShutdownSeconds = 0))
         val leases = (0 until 3).map { async { pool.acquire("$it") } }.awaitAll()
         leases.forEach { pool.release(it.id, reset = false) }
@@ -88,7 +88,7 @@ class PoolTest {
     }
 
     @Test
-    fun `the warm pool boots at start`() = runBlocking {
+    fun `the warm pool boots at start`() = runBlocking<Unit> {
         val (pool, _) = makePool(capacity = 4, minWarm = 2)
         pool.start()
         delay(150)
@@ -99,7 +99,7 @@ class PoolTest {
     }
 
     @Test
-    fun `a crashed emulator is detected`() = runBlocking {
+    fun `a crashed emulator is detected`() = runBlocking<Unit> {
         val (pool, backend) = makePool(capacity = 1)
         val lease = pool.acquire("a")
         backend.kill(lease.port)
@@ -111,7 +111,7 @@ class PoolTest {
     }
 
     @Test
-    fun `a device that fails to reset is dropped`() = runBlocking {
+    fun `a device that fails to reset is dropped`() = runBlocking<Unit> {
         val backend = FakeBackend(failReset = true)
         val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
         val lease = pool.acquire("a")
@@ -123,7 +123,7 @@ class PoolTest {
     }
 
     @Test
-    fun `many agents and few devices never share one`() = runBlocking {
+    fun `many agents and few devices never share one`() = runBlocking<Unit> {
         val (pool, backend) = makePool(capacity = 3)
         val holders = java.util.concurrent.ConcurrentHashMap<String, String>()
         val conflicts = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -144,7 +144,7 @@ class PoolTest {
     }
 
     @Test
-    fun `ports used by other emulators are skipped`() = runBlocking {
+    fun `ports used by other emulators are skipped`() = runBlocking<Unit> {
         val (pool, backend) = makePool(capacity = 2)
         backend.foreignPorts = setOf(5554, 5558) // Android Studio emulators, for instance
         val ports = listOf(async { pool.acquire("a") }, async { pool.acquire("b") }).awaitAll().map { it.port }

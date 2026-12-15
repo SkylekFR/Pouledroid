@@ -1,0 +1,67 @@
+package pouledroid
+
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.sse.SSE
+import io.ktor.client.request.header
+import io.ktor.http.HttpHeaders
+import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.client.mcpStreamableHttpTransport
+import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import kotlinx.serialization.json.Json
+import pouledroid.domain.PouledroidException
+import pouledroid.journeys.PlanReport
+import io.ktor.client.engine.cio.CIO as ClientCIO
+
+/** The server answered with an error. */
+class ServerException(message: String) : PouledroidException(message)
+
+/**
+ * A small client for a running pouledroid server, over MCP. Used by `pouledroid run`; usable
+ * from your own code too:
+ * ```
+ * PouledroidClient.connect("http://127.0.0.1:8765/mcp").use { it.runTestPlan(listOf("login")) }
+ * ```
+ */
+class PouledroidClient private constructor(private val http: HttpClient, private val client: Client) : AutoCloseable {
+    /** Calls a tool and returns its text; throws [ServerException] if the tool failed. */
+    suspend fun call(tool: String, args: Map<String, Any?> = emptyMap()): String {
+        val result = client.callTool(tool, args)
+        val body = result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text }
+        if (result.isError == true) throw ServerException(body)
+        return body
+    }
+
+    suspend fun journeyNames(): List<String> =
+        call("list_journeys").lines().filter { ": " in it }.map { it.substringBefore(":") }
+
+    suspend fun runTestPlan(journeys: List<String>, args: Map<String, Any?> = emptyMap()): PlanReport {
+        val json = call("run_test_plan", args + mapOf("journeys" to journeys, "report" to "json"))
+        return Json.decodeFromString(PlanReport.serializer(), json)
+    }
+
+    override fun close() {
+        kotlinx.coroutines.runBlocking { client.close() }
+        http.close()
+    }
+
+    companion object {
+        suspend fun connect(url: String, token: String = ""): PouledroidClient {
+            val http = HttpClient(ClientCIO) {
+                install(SSE)
+                // A test plan can run for many minutes: never time out waiting for the answer.
+                install(HttpTimeout) { requestTimeoutMillis = io.ktor.client.plugins.HttpTimeoutConfig.INFINITE_TIMEOUT_MS }
+                engine { requestTimeout = 0 }
+            }
+            val client = Client(Implementation("pouledroid-cli", VERSION))
+            try {
+                client.connect(http.mcpStreamableHttpTransport(url) { if (token.isNotEmpty()) header(HttpHeaders.Authorization, "Bearer $token") })
+            } catch (e: Exception) {
+                http.close()
+                throw e
+            }
+            return PouledroidClient(http, client)
+        }
+    }
+}

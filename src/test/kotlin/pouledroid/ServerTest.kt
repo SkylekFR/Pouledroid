@@ -1,0 +1,100 @@
+package pouledroid
+
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import kotlin.io.path.createTempDirectory
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
+
+private const val TOKEN = "s3cret"
+
+class ServerTest {
+    private val tmp = createTempDirectory("pouledroid-server")
+    private val server = TestServer(Config(host = "127.0.0.1", token = TOKEN, maxEmulators = "2", minWarm = 0, stateDir = tmp))
+
+    @AfterTest
+    fun stop() = server.close()
+
+    private fun get(path: String, token: String? = null): HttpResponse<String> {
+        val request = HttpRequest.newBuilder(URI("${server.url}$path")).apply { token?.let { header("Authorization", "Bearer $it") } }.build()
+        return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString())
+    }
+
+    @Test
+    fun `everything but healthz needs the token`() {
+        assertEquals(200, get("/healthz").statusCode())
+        assertEquals(401, get("/status").statusCode())
+        val post = HttpRequest.newBuilder(URI("${server.url}/mcp")).POST(HttpRequest.BodyPublishers.ofString("{}")).build()
+        assertEquals(401, HttpClient.newHttpClient().send(post, HttpResponse.BodyHandlers.ofString()).statusCode())
+        val status = get("/status", TOKEN)
+        assertEquals(200, status.statusCode())
+        assertEquals(2, kotlinx.serialization.json.Json.parseToJsonElement(status.body()).jsonObject["capacity"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `two agents get two devices over MCP`() = runBlocking<Unit> {
+        TestClient.connect(server.url, TOKEN).use { a ->
+            TestClient.connect(server.url, TOKEN).use { b ->
+                val names = a.toolDescriptions().keys
+                assertTrue(
+                    names.containsAll(
+                        listOf("acquire_device", "release_device", "screenshot", "ui_tree", "tap_element", "type_text", "install_apk", "shell", "pool_status"),
+                    ),
+                )
+                val leaseA = a.call("acquire_device", mapOf("label" to "agent-a")).json
+                val leaseB = b.call("acquire_device", mapOf("label" to "agent-b")).json
+                assertNotEquals(leaseA["serial"], leaseB["serial"])
+                assertEquals("1080x2400", leaseA["screen"]!!.jsonPrimitive.content)
+                val idA = leaseA["lease_id"]!!.jsonPrimitive.content
+                val idB = leaseB["lease_id"]!!.jsonPrimitive.content
+
+                assertContains(a.call("ui_tree", mapOf("lease_id" to idA)).text, "text=\"Sign in\"")
+                val tap = a.call("tap_element", mapOf("lease_id" to idA, "text" to "sign in"))
+                assertFalse(tap.isError, tap.text)
+                assertContains(tap.text, "(540,1075)")
+
+                // Agent b can't use agent a's lease once released, and errors are readable.
+                a.call("release_device", mapOf("lease_id" to idA))
+                val stale = b.call("tap", mapOf("lease_id" to idA, "x" to 1, "y" to 1))
+                assertTrue(stale.isError)
+                assertContains(stale.text, "unknown or expired lease")
+
+                val badKey = b.call("press_key", mapOf("lease_id" to idB, "key" to "nope"))
+                assertTrue(badKey.isError)
+                assertContains(badKey.text, "unknown key")
+
+                val labels = b.call("pool_status").json["emulators"]!!.jsonArray.map { it.jsonObject["lease_label"]?.jsonPrimitive?.content }
+                assertContains(labels, "agent-b")
+            }
+        }
+    }
+
+    @Test
+    fun `screenshots come back as images`() = runBlocking<Unit> {
+        TestClient.connect(server.url, TOKEN).use { client ->
+            val lease = client.call("acquire_device").json["lease_id"]!!.jsonPrimitive.content
+            // FakeAdb has no screen to capture: a readable error, not a crash.
+            val answer = client.call("screenshot", mapOf("lease_id" to lease))
+            assertTrue(answer.isError)
+            assertContains(answer.text, "PNG")
+        }
+    }
+
+    @Test
+    fun `a wrong token is rejected`() {
+        assertFails { runBlocking { TestClient.connect(server.url, token = "wrong").use { it.toolDescriptions() } } }
+    }
+}

@@ -62,7 +62,7 @@ data class Node(
     }
 }
 
-/** Reads the XML written by `uiautomator dump` into a flat list of nodes, in document order. */
+/** Reads the XML of a UI Automator dump into a flat list of nodes, in document order. */
 fun parseUiXml(xml: String): List<Node> {
     val start = xml.indexOf("<?xml").takeIf { it >= 0 } ?: xml.indexOf("<hierarchy").takeIf { it >= 0 } ?: 0
     val document = DocumentBuilderFactory.newInstance().newDocumentBuilder()

@@ -15,6 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 import pouledroid.ADB_AUTODISCOVER_MAX
 import pouledroid.Config
+import pouledroid.domain.Device
 import pouledroid.domain.LeaseException
 import pouledroid.domain.PoolBusyException
 import pouledroid.domain.PoolException
@@ -196,6 +197,9 @@ class Pool(
         lease.lastSeen = now()
         return lease
     }
+
+    /** The device behind a lease. */
+    fun device(lease: Lease): Device = backend.device(lease.instance)
 
     /** Gives a device back. By default it is reset to the clean snapshot before the next agent gets it. */
     suspend fun release(leaseId: String, reset: Boolean = config.resetOnRelease) {

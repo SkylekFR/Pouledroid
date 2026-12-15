@@ -35,10 +35,18 @@ fun interface Downloader {
 }
 
 val runSdkCommand = SdkCommandRunner { command, environment, input, what ->
-    val builder = ProcessBuilder(command).redirectErrorStream(true)
+    val builder = ProcessBuilder(command).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.PIPE)
     builder.environment().apply { clear(); putAll(environment) }
-    val process = builder.start()
-    process.outputStream.bufferedWriter().use { it.write(input) }
+    val process = try {
+        builder.start()
+    } catch (e: java.io.IOException) {
+        throw SetupException("cannot run $what: ${e.message}")
+    }
+    try {
+        process.outputStream.bufferedWriter().use { it.write(input) } // answers "y" to license prompts
+    } catch (e: java.io.IOException) {
+        // The tool exited without reading its input: fine.
+    }
     val output = process.inputStream.bufferedReader().readText()
     process.waitFor(1, TimeUnit.HOURS)
     if (process.exitValue() != 0) throw SetupException("$what failed:\n${output.takeLast(3000)}")
