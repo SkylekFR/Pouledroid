@@ -71,6 +71,12 @@ class ServerTest {
                 val tap = a.call("tap_element", mapOf("lease_id" to idA, "text" to "sign in"))
                 assertFalse(tap.isError, tap.text)
                 assertContains(tap.text, "(540,1075)")
+                val blank = a.call("tap_element", mapOf("lease_id" to idA, "text" to "  "))
+                assertTrue(blank.isError)
+                assertContains(blank.text, "give at least one")
+                val mixed = a.call("tap_element", mapOf("lease_id" to idA, "text" to "Sign in", "resource_id" to "", "exact" to true))
+                assertFalse(mixed.isError, mixed.text)
+                assertContains(mixed.text, "(540,1075)")
 
                 // Agent b can't use agent a's lease once released, and errors are readable.
                 a.call("release_device", mapOf("lease_id" to idA))

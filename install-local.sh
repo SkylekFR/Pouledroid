@@ -82,11 +82,20 @@ mkdir -p "$HOME_DIR"
 mv "$TMP/dist/pouledroid" "$APP_DIR"
 
 mkdir -p "$BIN_DIR"
+shell_literal() {
+  escaped=$(printf '%s.' "$1" | sed "s/'/'\\\\''/g")
+  printf "'%s'" "${escaped%.}"
+}
 cat > "$BIN_DIR/pouledroid" <<WRAPPER
 #!/bin/sh
 # Runs pouledroid with the Java found at install time (override with POULEDROID_JAVA_HOME).
-JAVA_HOME="\${POULEDROID_JAVA_HOME:-$JAVA}" exec "$APP_DIR/bin/pouledroid" "\$@"
+JAVA_HOME=\${POULEDROID_JAVA_HOME:-}
 WRAPPER
+printf '[ -n "$JAVA_HOME" ] || JAVA_HOME=' >> "$BIN_DIR/pouledroid"
+shell_literal "$JAVA" >> "$BIN_DIR/pouledroid"
+printf '\nexport JAVA_HOME\nexec ' >> "$BIN_DIR/pouledroid"
+shell_literal "$APP_DIR/bin/pouledroid" >> "$BIN_DIR/pouledroid"
+printf ' "$@"\n' >> "$BIN_DIR/pouledroid"
 chmod +x "$BIN_DIR/pouledroid"
 
 if [ "${POULEDROID_SKIP_SETUP:-0}" != 1 ]; then

@@ -109,9 +109,9 @@ fun ToolRegistry.screenTools(app: AppContext) {
         number("wait_seconds", default = LIVE_FIND_TIMEOUT),
     ) { args ->
         val selector = Selector(
-            text = args.stringOrNull("text"),
-            id = args.stringOrNull("resource_id"),
-            desc = args.stringOrNull("content_desc"),
+            text = args.stringOrNull("text")?.takeUnless { it.isBlank() },
+            id = args.stringOrNull("resource_id")?.takeUnless { it.isBlank() },
+            desc = args.stringOrNull("content_desc")?.takeUnless { it.isBlank() },
             exact = args.bool("exact"),
             index = args.int("index"),
         )

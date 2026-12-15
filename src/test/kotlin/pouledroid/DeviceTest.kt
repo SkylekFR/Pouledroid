@@ -83,6 +83,10 @@ class DeviceTest {
         for (bad in listOf(mapOf("colour" to "red"), mapOf("text" to "x", "colour" to "red"), 3)) {
             assertFailsWith<JourneyException> { Selector.parse(bad) }
         }
+        for (field in listOf("text", "id", "desc")) {
+            assertFailsWith<JourneyException> { Selector.parse(mapOf(field to null)) }
+        }
+        assertEquals(Selector(text = "OK"), Selector.parse(mapOf("text" to "OK", "id" to null)))
     }
 
     @Test

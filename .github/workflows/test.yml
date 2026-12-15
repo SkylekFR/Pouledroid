@@ -65,6 +65,16 @@ jobs:
           out=$(POULEDROID_HOME="$RUNNER_TEMP/empty" "$HOME/.local/bin/pouledroid" doctor 2>&1 || true)
           echo "$out"
           echo "$out" | grep -q "pouledroid local"
+          tricky_java="$RUNNER_TEMP/java '\$(touch should-not-exist)\`echo no\`"
+          mkdir -p "$tricky_java/bin"
+          ln -s "$JAVA_HOME/bin/java" "$tricky_java/bin/java"
+          export JAVA_HOME="$tricky_java"
+          export POULEDROID_HOME="$RUNNER_TEMP/app '\$(touch should-not-exist)\`echo no\`"
+          export POULEDROID_BIN="$RUNNER_TEMP/test-bin"
+          sh install-local.sh
+          "$POULEDROID_BIN/pouledroid" --version
+          POULEDROID_JAVA_HOME="$tricky_java" "$POULEDROID_BIN/pouledroid" --version
+          test ! -e should-not-exist
       - name: install-local.ps1
         if: runner.os == 'Windows'
         shell: pwsh
