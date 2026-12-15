@@ -16,6 +16,8 @@ import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.client.mcpStreamableHttpTransport
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import pouledroid.domain.PouledroidException
 import pouledroid.journeys.PlanReport
@@ -74,8 +76,9 @@ class PouledroidClient private constructor(
         return body
     }
 
+    /** The names of the saved journeys, in machine-readable form (not parsed from the descriptions). */
     suspend fun journeyNames(): List<String> =
-        call("list_journeys").lines().filter { ": " in it }.map { it.substringBefore(":") }
+        Json.decodeFromString(ListSerializer(String.serializer()), call("list_journeys", mapOf("format" to "names")))
 
     suspend fun runTestPlan(journeys: List<String>, args: Map<String, Any?> = emptyMap()): PlanReport {
         val json = call("run_test_plan", args + mapOf("journeys" to journeys, "report" to "json"))

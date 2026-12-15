@@ -1,7 +1,10 @@
 package pouledroid.server.tools
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import pouledroid.ApkSource
+import pouledroid.DeviceSession
 import pouledroid.domain.PouledroidException
 import pouledroid.domain.describeScreen
 import pouledroid.journeys.Actions
@@ -13,15 +16,26 @@ import pouledroid.server.AppContext
 import pouledroid.server.Reply
 import pouledroid.server.ToolRegistry
 import pouledroid.server.boolean
-import pouledroid.server.image
 import pouledroid.server.integer
 import pouledroid.server.string
 import pouledroid.server.stringList
 import pouledroid.server.stringMap
 import pouledroid.server.text
 
-private fun withScreenshot(result: JourneyResult, summary: String): Reply =
-    result.screenshot?.let { image(it, summary) } ?: text(summary)
+/**
+ * A journey's outcome: an MCP error result when it failed, with the screen at the failure (and
+ * its screenshot) kept. Sending the screenshot updates the session's scale, as the screenshot
+ * tool does, so that taps in screenshot coordinates match the image the agent just saw.
+ */
+private fun journeyReply(session: DeviceSession, result: JourneyResult): Reply {
+    val summary = result.summary()
+    val screenshot = result.screenshot ?: return Reply.Text(summary, isError = !result.ok)
+    session.screenshotScale = result.screenshotScale
+    return Reply.Image(screenshot, summary, isError = !result.ok)
+}
+
+/** A one-line description, so `list_journeys` keeps one journey per line. */
+private fun oneLine(text: String) = text.replace(Regex("\\s+"), " ").trim()
 
 /** Recording, replaying and managing journeys; test plans. */
 fun ToolRegistry.journeyTools(app: AppContext) {
@@ -52,8 +66,12 @@ fun ToolRegistry.journeyTools(app: AppContext) {
             journey.steps.forEach { session.perform(it) }
             text("ok" + if (recording) " - recorded" else "")
         } catch (e: PouledroidException) {
+            // An error result (isError), with the screen the agent needs to understand why.
             val screen = describeScreen(session.executor.context.lastNodes, limit = 30)
-            text("FAIL: ${e.message}" + (if (screen.isNotEmpty()) "\nscreen:\n$screen" else "") + if (recording) "\n(not recorded)" else "")
+            Reply.Text(
+                "FAIL: ${e.message}" + (if (screen.isNotEmpty()) "\nscreen:\n$screen" else "") + if (recording) "\n(not recorded)" else "",
+                isError = true,
+            )
         }
     }
 
@@ -64,22 +82,32 @@ fun ToolRegistry.journeyTools(app: AppContext) {
         values kept as defaults. Returns the journey YAML.""",
         string("lease_id"), boolean("save", default = true), stringMap("params"),
     ) { args ->
-        val journey = app.sessions.get(args.string("lease_id")).stopRecording(args.stringMap("params"))
-        when {
-            !args.bool("save") -> text("discarded")
-            journey.steps.isEmpty() -> text("nothing recorded")
-            else -> text("saved ${app.store.save(journey)}\n\n${journey.toYaml()}")
+        // The recording ends only if this succeeds: a failed save can be retried.
+        app.sessions.get(args.string("lease_id")).stopRecording(args.stringMap("params")) { journey ->
+            when {
+                !args.bool("save") -> text("discarded")
+                journey.steps.isEmpty() -> text("nothing recorded")
+                else -> text("saved ${app.store.save(journey)}\n\n${journey.toYaml()}")
+            }
         }
     }
 
-    tool("list_journeys", "List saved journeys with their description, parameters and step count.") {
+    tool(
+        "list_journeys",
+        """List saved journeys with their description, parameters and step count, one per line.
+        format="names" returns only their names, as a JSON array (used by `pouledroid run`).""",
+        string("format", default = "text", choices = listOf("text", "names")),
+    ) { args ->
         val journeys = app.store.list()
+        if (args.string("format") == "names") {
+            return@tool text(Json.encodeToString(ListSerializer(String.serializer()), journeys.map { it.name }))
+        }
         if (journeys.isEmpty()) return@tool text("no journeys yet")
         text(
             journeys.joinToString("\n") { j ->
                 "${j.name}: ${j.steps.size} steps" +
                     (if (j.params.isNotEmpty()) ", params ${j.params.keys.sorted()}" else "") +
-                    if (j.description.isNotEmpty()) " - ${j.description}" else ""
+                    if (j.description.isNotBlank()) " - ${oneLine(j.description)}" else ""
             },
         )
     }
@@ -110,11 +138,14 @@ fun ToolRegistry.journeyTools(app: AppContext) {
         string("lease_id"), string("name"), stringMap("params"), boolean("screenshot_on_failure", default = true),
     ) { args ->
         val session = app.sessions.get(args.string("lease_id"))
-        val result = JourneyRunner(session.executor, app.config.runsPath).run(
-            app.store.get(args.string("name")), args.stringMap("params"),
-            screenshotOnFailure = args.bool("screenshot_on_failure"),
-        )
-        withScreenshot(result, result.summary())
+        val journey = app.store.get(args.string("name"))
+        // The replay can outlast lease_ttl_s: keep the lease alive until it is over.
+        val result = session.keepAlive {
+            JourneyRunner(session.executor, app.config.runsPath).run(
+                journey, args.stringMap("params"), screenshotOnFailure = args.bool("screenshot_on_failure"),
+            )
+        }
+        journeyReply(session, result)
     }
 
     tool(

@@ -1,6 +1,8 @@
 package pouledroid.pool
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -9,7 +11,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -63,12 +67,36 @@ class Lease(val id: String, val instance: Instance, val label: String) {
      */
     internal fun expireIfIdle(ttlSeconds: Int): Boolean {
         val seen = lastSeenNanos.get()
-        if (seen == ENDED || System.nanoTime() - seen < ttlSeconds * 1_000_000_000L) return false
+        if (seen == ENDED || holds.get() > 0 || System.nanoTime() - seen < ttlSeconds * 1_000_000_000L) return false
         return lastSeenNanos.compareAndSet(seen, ENDED)
     }
 
     /** Ends the lease now (release, crash, shutdown). */
     internal fun end() = lastSeenNanos.set(ENDED)
+
+    /** How many server-side operations are using the lease right now (see [keepAlive]). */
+    private val holds = AtomicInteger(0)
+
+    /**
+     * Keeps the lease from expiring while [block] runs: a journey replay, a test plan or a long
+     * step can take longer than `lease_ttl_s` without any new tool call. The idle time counts
+     * again from the end of [block].
+     */
+    suspend fun <T> keepAlive(block: suspend () -> T): T {
+        holds.incrementAndGet()
+        // Renewing after counting the hold makes it atomic with expireIfIdle: either the reaper
+        // ended the lease first (renew fails), or its compare-and-set fails on the new time.
+        if (!renew()) {
+            holds.decrementAndGet()
+            throw LeaseException("lease '$id' expired; call acquire_device again.")
+        }
+        try {
+            return block()
+        } finally {
+            renew()
+            holds.decrementAndGet()
+        }
+    }
 
     private companion object {
         const val ENDED = Long.MIN_VALUE
@@ -81,6 +109,8 @@ private class Slot(val port: Int, var state: SlotState, var warm: Boolean = fals
     var lease: Lease? = null
     var idleSince: Double = now()
     var leasesServed = 0
+    /** Given back without a reset (`release_device(reset=false)`): the next agent sees the old state. */
+    var dirty = false
 }
 
 @Serializable
@@ -168,8 +198,8 @@ class Pool(
     }
 
     /**
-     * Stops every emulator. Waiting agents are woken up and fail; boots in progress stop their
-     * emulator instead of publishing it.
+     * Stops every emulator. Waiting agents are woken up and fail; boots in progress (warm and
+     * on-demand ones, which all run in [scope]) stop their emulator instead of publishing it.
      */
     suspend fun close(): Unit = cleanup {
         lock.withLock { closed = true }
@@ -190,8 +220,18 @@ class Pool(
 
     // ---- Leasing
 
-    /** Lends a device to an agent, waiting up to [waitSeconds] if all are busy. */
-    suspend fun acquire(label: String = "", waitSeconds: Double = 120.0): Lease {
+    /**
+     * Lends a device to an agent, waiting up to [waitSeconds] if all are busy. With [clean], a
+     * device the previous holder gave back without a reset is reset first, so the caller always
+     * starts from the clean snapshot (test plans need this).
+     */
+    suspend fun acquire(label: String = "", waitSeconds: Double = 120.0, clean: Boolean = false): Lease {
+        val lease = acquireAny(label, waitSeconds)
+        if (clean) resetIfDirty(lease)
+        return lease
+    }
+
+    private suspend fun acquireAny(label: String, waitSeconds: Double): Lease {
         if (closed) throw PoolException("pool is shutting down")
         val deadline = now() + maxOf(0.0, waitSeconds)
         val reserved: Slot
@@ -223,6 +263,20 @@ class Pool(
             waitingCount.decrementAndGet()
         }
 
+        // The boot runs in the pool's scope, so that close() waits for it and stops its emulator.
+        val booting = scope.async { bootForLease(reserved, label) }
+        try {
+            return booting.await()
+        } catch (e: CancellationException) {
+            cleanup { reclaim(booting, reserved) }
+            currentCoroutineContext().ensureActive() // we were cancelled ourselves: keep that cancellation
+            throw PoolException("pool is shutting down") // the pool cancelled the boot
+        }
+    }
+
+    /** Boots the emulator of a reserved slot and leases it to [label]; runs in [scope]. */
+    private suspend fun bootForLease(reserved: Slot, label: String): Lease {
+        val job = currentCoroutineContext()[Job]
         val instance = try {
             backend.boot(reserved.port)
         } catch (e: Throwable) {
@@ -230,26 +284,71 @@ class Pool(
             throw e
         }
         // Publish the emulator only if the pool still holds our reservation (close() may have run).
-        val lease = cleanup {
+        // If the agent stopped waiting meanwhile, the emulator becomes idle instead of leased.
+        val outcome = cleanup {
             lock.withLock {
-                if (!closed && slots[reserved.port] === reserved) {
-                    reserved.instance = instance
-                    newLease(reserved, label)
-                } else {
-                    null
+                when {
+                    closed || slots[reserved.port] !== reserved -> null
+                    job?.isActive == false -> {
+                        reserved.instance = instance
+                        reserved.state = SlotState.IDLE
+                        reserved.idleSince = now()
+                        Unit
+                    }
+                    else -> {
+                        reserved.instance = instance
+                        newLease(reserved, label)
+                    }
                 }
             }
         }
-        if (lease == null) {
-            stopQuietly(instance)
-            throw PoolException("pool is shutting down")
+        when (outcome) {
+            is Lease -> return outcome
+            null -> {
+                stopQuietly(instance)
+                throw PoolException("pool is shutting down")
+            }
+            else -> {
+                signalChange()
+                throw CancellationException("the agent stopped waiting for the device")
+            }
         }
-        return lease
+    }
+
+    /**
+     * After an acquisition was cancelled: makes sure the boot is over and that no lease is left
+     * for an agent that will never use it. Its emulator stays in the pool as an idle device.
+     */
+    private suspend fun reclaim(booting: Deferred<Lease>, reserved: Slot) {
+        booting.cancel()
+        booting.join()
+        val lease = runCatching { booting.await() }.getOrNull()
+        if (lease != null) {
+            lock.withLock { if (leases[lease.id] === lease) endLease(lease, reset = false) }
+        } else {
+            unreserve(reserved) // in case the boot never started
+        }
+    }
+
+    /** Resets a freshly leased device if its previous holder left it dirty. */
+    private suspend fun resetIfDirty(lease: Lease) {
+        val slot = lock.withLock { slots[lease.port]?.takeIf { it.lease === lease && it.dirty } } ?: return
+        try {
+            lease.keepAlive { backend.reset(lease.instance) }
+        } catch (e: CancellationException) {
+            cleanup { lock.withLock { if (leases[lease.id] === lease) endLease(lease, reset = true) } }
+            throw e
+        } catch (e: Exception) {
+            log.warning("reset of port ${slot.port} before use failed ($e); stopping it")
+            drop(slot)
+            throw PoolException("could not reset ${lease.serial} before use: ${e.message}; try again")
+        }
+        lock.withLock { if (slot.lease === lease) slot.dirty = false }
     }
 
     /** Gives back a slot reserved for a boot that failed or was cancelled, so it frees capacity. */
     private suspend fun unreserve(slot: Slot) = cleanup {
-        lock.withLock { slots.remove(slot.port, slot) }
+        lock.withLock { if (slot.state == SlotState.BOOTING) slots.remove(slot.port, slot) }
         signalChange()
     }
 
@@ -304,10 +403,12 @@ class Pool(
             slot.lease = null
             if (reset) {
                 slot.state = SlotState.RESETTING
+                slot.dirty = false // the reset below runs before anyone can lease the slot again
                 scope.launch { resetSlot(slot) }
             } else {
                 slot.state = SlotState.IDLE
                 slot.idleSince = now()
+                slot.dirty = true
                 signalChange()
             }
         }

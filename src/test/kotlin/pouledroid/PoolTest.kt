@@ -1,14 +1,18 @@
 package pouledroid
 
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import pouledroid.domain.LeaseException
 import pouledroid.domain.PoolBusyException
+import pouledroid.pool.Backend
+import pouledroid.pool.Instance
 import pouledroid.pool.Pool
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -192,15 +196,85 @@ class PoolTest {
     }
 
     @Test
-    fun `an emulator that finishes booting after close is stopped`() = runBlocking<Unit> {
-        val backend = FakeBackend(bootDelayMillis = 300)
+    fun `close waits for an on-demand boot and stops its emulator`() = runBlocking<Unit> {
+        // A boot that cannot be interrupted, like an emulator already past the point of no return.
+        val backend = SlowBoot(FakeBackend(), bootMillis = 300)
         val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
         val agent = async { runCatching { pool.acquire("a") } }
         delay(50)
         pool.close()
+        // Checked right after close(): the JVM may exit now, so nothing can be left running.
+        assertEquals(1, backend.fake.booted)
+        assertEquals(1, backend.fake.stopped)
         val result = withTimeout(2000) { agent.await() }
         assertTrue(result.exceptionOrNull() is pouledroid.domain.PoolException, "$result")
-        assertEquals(1, backend.booted)
-        assertEquals(1, backend.stopped)
+    }
+
+    @Test
+    fun `close cancels an on-demand boot`() = runBlocking<Unit> {
+        val backend = FakeBackend(bootDelayMillis = 10_000)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        val agent = async { runCatching { pool.acquire("a") } }
+        delay(50)
+        val elapsed = measureTime { pool.close() }
+        assertTrue(elapsed.inWholeSeconds < 5, "took $elapsed")
+        val result = withTimeout(2000) { agent.await() }
+        assertTrue(result.exceptionOrNull() is pouledroid.domain.PoolException, "$result")
+    }
+
+    @Test
+    fun `an acquisition cancelled during its boot leaves no lease behind`() = runBlocking<Unit> {
+        val backend = SlowBoot(FakeBackend(), bootMillis = 200)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        val agent = launch { pool.acquire("gone") }
+        delay(50)
+        agent.cancel()
+        agent.join()
+        // The emulator booted anyway: it is kept, idle, for the next agent.
+        val emulator = pool.status().emulators.single()
+        assertEquals("idle", emulator.state)
+        assertEquals(null, emulator.leaseLabel)
+        assertEquals("b", pool.acquire("b", waitSeconds = 0.1).label)
+        pool.close()
+    }
+
+    @Test
+    fun `a lease kept alive by long server-side work does not expire`() = runBlocking<Unit> {
+        val (pool, backend) = makePool(capacity = 1, config = Config(leaseTtlSeconds = 0))
+        val lease = pool.acquire("a")
+        lease.keepAlive {
+            delay(10)
+            pool.reapOnce() // no tool call for longer than the TTL, but a journey is running
+            assertEquals(lease, pool.get(lease.id))
+        }
+        assertEquals(0, backend.resets)
+        delay(10)
+        pool.reapOnce() // once the work is over, the lease can expire again
+        assertFailsWith<LeaseException> { pool.get(lease.id) }
+        pool.close()
+    }
+
+    @Test
+    fun `a clean acquisition resets a device given back without a reset`() = runBlocking<Unit> {
+        val (pool, backend) = makePool(capacity = 1)
+        pool.release(pool.acquire("a").id, reset = false)
+        pool.release(pool.acquire("b").id, reset = false) // an agent may take it as it is
+        assertEquals(0, backend.resets)
+        val lease = pool.acquire("test plan", clean = true)
+        assertEquals(1, backend.resets)
+        pool.release(lease.id, reset = false)
+        pool.release(pool.acquire("c").id) // reset on release...
+        delay(50)
+        pool.acquire("test plan", clean = true) // ...so no second reset is needed
+        assertEquals(2, backend.resets)
+        pool.close()
+    }
+}
+
+/** A backend whose boot cannot be cancelled once started. */
+private class SlowBoot(val fake: FakeBackend, private val bootMillis: Long) : Backend by fake {
+    override suspend fun boot(port: Int): Instance = withContext(NonCancellable) {
+        delay(bootMillis)
+        fake.boot(port)
     }
 }

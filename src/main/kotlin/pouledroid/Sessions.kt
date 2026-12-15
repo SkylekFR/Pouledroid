@@ -12,6 +12,7 @@ import pouledroid.journeys.Step
 import pouledroid.journeys.StepContext
 import pouledroid.journeys.StepExecutor
 import pouledroid.journeys.recordable
+import pouledroid.pool.Lease
 import pouledroid.pool.Pool
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -23,7 +24,8 @@ import kotlin.math.roundToInt
  * Every agent action is a journey step performed through the session, so recording a journey
  * is simply keeping the steps that succeeded.
  */
-class DeviceSession(override val leaseId: String, val device: Device, context: StepContext) : LeasedDevice {
+class DeviceSession(private val lease: Lease, val device: Device, context: StepContext) : LeasedDevice {
+    override val leaseId get() = lease.id
     override val executor = StepExecutor(context)
 
     /** Image pixels per device pixel of the last screenshot sent to the agent. */
@@ -31,8 +33,11 @@ class DeviceSession(override val leaseId: String, val device: Device, context: S
     var recording: Recording? = null
         private set
 
+    /** Keeps the lease from expiring while [block] runs, however long it takes. */
+    override suspend fun <T> keepAlive(block: suspend () -> T): T = lease.keepAlive(block)
+
     /** Runs a step now. When recording, keeps it (in its replayable form) once it succeeded. */
-    suspend fun perform(step: Step, timeoutSeconds: Double? = null) {
+    suspend fun perform(step: Step, timeoutSeconds: Double? = null) = keepAlive {
         Actions.validate(step)
         val keep = recording?.let { recordable(step, device) }
         executor.execute(step, timeoutSeconds)
@@ -58,11 +63,16 @@ class DeviceSession(override val leaseId: String, val device: Device, context: S
         recording = Recording(name, description)
     }
 
-    fun stopRecording(params: Map<String, String> = emptyMap()): Journey {
+    /**
+     * Stops recording and hands the journey to [keep] (to save it, for instance). The recording
+     * is cleared only once [keep] succeeded, so a failed save can be retried without losing steps.
+     */
+    fun <T> stopRecording(params: Map<String, String> = emptyMap(), keep: (Journey) -> T): T {
         val journey = recording?.toJourney(params)
             ?: throw JourneyException("no recording in progress on this lease; call start_recording first")
+        val result = keep(journey)
         recording = null
-        return journey
+        return result
     }
 }
 
@@ -76,10 +86,11 @@ class SessionManager(private val pool: Pool, private val contextFor: (Device) ->
 
     override val capacity get() = pool.capacity
 
-    suspend fun open(label: String, waitSeconds: Double): DeviceSession {
-        val lease = pool.acquire(label, waitSeconds)
+    /** Leases a device; with [clean], one that is reset if its last holder did not reset it. */
+    suspend fun open(label: String, waitSeconds: Double, clean: Boolean = false): DeviceSession {
+        val lease = pool.acquire(label, waitSeconds, clean)
         val device = pool.device(lease)
-        return DeviceSession(lease.id, device, contextFor(device)).also { sessions[lease.id] = it }
+        return DeviceSession(lease, device, contextFor(device)).also { sessions[lease.id] = it }
     }
 
     /** The live session of a lease; renews the lease. */
@@ -89,13 +100,14 @@ class SessionManager(private val pool: Pool, private val contextFor: (Device) ->
     }
 
     /** Releases the lease. Returns true if an unsaved recording was thrown away. */
-    suspend fun close(leaseId: String, reset: Boolean = true): Boolean {
+    suspend fun close(leaseId: String, reset: Boolean): Boolean {
         val discarded = sessions[leaseId]?.recording != null
         pool.release(leaseId, reset)
         return discarded
     }
 
-    override suspend fun lease(label: String, waitSeconds: Double) = open(label, waitSeconds)
+    /** Test plans always get the clean snapshot, whatever the previous holder did. */
+    override suspend fun lease(label: String, waitSeconds: Double) = open(label, waitSeconds, clean = true)
 
     override suspend fun giveBack(leaseId: String) {
         try {

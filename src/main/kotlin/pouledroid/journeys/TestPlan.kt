@@ -18,11 +18,16 @@ import java.util.concurrent.ConcurrentHashMap
 interface LeasedDevice {
     val leaseId: String
     val executor: StepExecutor
+
+    /** Keeps the lease from expiring while [block] runs (an install and a replay can be long). */
+    suspend fun <T> keepAlive(block: suspend () -> T): T
 }
 
 /** Hands out fresh devices to test plans (the session manager over the pool, in production). */
 interface DeviceProvider {
     val capacity: Int
+
+    /** A device reset to the clean snapshot, even if its previous holder gave it back without a reset. */
     suspend fun lease(label: String, waitSeconds: Double): LeasedDevice
     suspend fun giveBack(leaseId: String)
 }
@@ -91,8 +96,10 @@ class TestPlanRunner(
             }
             serials += device.executor.device.serial
             try {
-                apk?.let { installer.install(device.executor.device, it) }
-                PlanEntry(journey.name, JourneyRunner(device.executor, artifactsDir).run(journey, params))
+                device.keepAlive {
+                    apk?.let { installer.install(device.executor.device, it) }
+                    PlanEntry(journey.name, JourneyRunner(device.executor, artifactsDir).run(journey, params))
+                }
             } catch (e: PouledroidException) {
                 PlanEntry(journey.name, error = "setup failed: ${e.message}")
             } catch (e: java.io.IOException) {
