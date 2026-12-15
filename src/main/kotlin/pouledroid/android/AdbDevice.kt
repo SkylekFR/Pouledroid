@@ -1,5 +1,6 @@
 package pouledroid.android
 
+import org.xml.sax.SAXException
 import pouledroid.domain.Device
 import pouledroid.domain.DeviceException
 import pouledroid.domain.JourneyException
@@ -14,13 +15,12 @@ import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.file.Path
+import java.util.UUID
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
 import kotlin.math.max
 import kotlin.math.roundToInt
-
-private const val UI_DUMP_PATH = "/sdcard/pouledroid_ui.xml"
 
 /** Quotes text for `adb shell input text`, which reads `%s` as a space. */
 fun inputTextArgument(text: String): String {
@@ -107,10 +107,19 @@ class AdbDevice(private val adb: Adb) : Device {
 
     override suspend fun uiNodes(): List<Node> {
         // Dump to a file, then read it: `uiautomator dump /dev/tty` is unreliable across Android versions.
-        val result = adb.shell("uiautomator dump $UI_DUMP_PATH >/dev/null && cat $UI_DUMP_PATH", timeoutSeconds = 45.0)
-            .check("uiautomator dump")
+        // Each dump gets its own file, removed once read: uiautomator can succeed without writing one
+        // (screen not idle), and reading an older file would show a stale screen.
+        val path = "/sdcard/pouledroid_ui_${UUID.randomUUID()}.xml"
+        val result = adb.shell(
+            "uiautomator dump $path >/dev/null && cat $path; status=\$?; rm -f $path; exit \$status",
+            timeoutSeconds = 45.0,
+        ).check("uiautomator dump")
         if ("<hierarchy" !in result.text) throw DeviceException("uiautomator returned no hierarchy: ${result.text.take(300)}")
-        return parseUiXml(result.text)
+        return try {
+            parseUiXml(result.text)
+        } catch (e: SAXException) {
+            throw DeviceException("uiautomator returned malformed XML: ${e.message}")
+        }
     }
 
     override suspend fun screenshot(maxSide: Int): Screenshot {
