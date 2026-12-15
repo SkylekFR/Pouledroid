@@ -23,7 +23,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import device
-from .adb import AdbError
+from .adb import Adb, AdbError
+from .journeys import ACTIONS, Journey, JourneyStore, Recorder, Runner, RunResult, selector_for_point
 from .backend import Backend
 from .config import Config
 from .pool import Pool, PoolError
@@ -44,6 +45,16 @@ Workflow:
 Tips: prefer ui_tree + tap_element over guessing coordinates from screenshots. Coordinates for
 tap/swipe default to the space of your last screenshot; pass space="device" for ui_tree
 coordinates. Never hold more than one lease unless you really need two devices.
+
+Journeys (record once, replay without you, almost no tokens):
+- start_recording(lease_id, name), then drive the app normally; your actions become steps
+  (taps are stored as element selectors, not coordinates). Add checks with run_step, e.g.
+  run_step(lease_id, "assert_visible: {text: Welcome}"). stop_recording(lease_id, params=...)
+  saves it; params turns literal values (an email...) into {{placeholders}}.
+- run_journey(lease_id, name) replays it deterministically and returns PASS, or FAIL with the
+  failing step and the screen at that moment. Fix a broken step with get_journey + save_journey.
+- run_test_plan([names], apk_...) runs many journeys in parallel, each on its own fresh device
+  from the pool. Check list_journeys before recording something that may already exist.
 """
 
 Space = Literal["screenshot", "device"]
@@ -66,12 +77,42 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
     mcp = MCPServer(name="pouledroid", instructions=INSTRUCTIONS, version="0.1.0")
     backend: Backend = pool.backend
 
-    def tool(fn):
-        return mcp.tool()(_tool_errors(fn))
+    def tool(fn=None, *, doc_suffix: str = ""):
+        def deco(f):
+            if doc_suffix:
+                f.__doc__ = (f.__doc__ or "").rstrip() + " " + doc_suffix
+            return mcp.tool(description=" ".join((f.__doc__ or "").split()))(_tool_errors(f))
+        return deco(fn) if fn is not None else deco
 
     def dev(lease_id: str):
         lease, inst = pool.get(lease_id)
         return lease, backend.adb(inst)
+
+    store = JourneyStore(cfg.journeys_path)
+    recorder = Recorder()
+
+    def recording(lease_id: str) -> bool:
+        return recorder.active(lease_id) is not None
+
+    def rec(lease_id: str, step: dict) -> None:
+        recorder.add(lease_id, step)
+
+    async def rec_point(lease_id: str, adb: Adb, x: int, y: int, action: str, extra: dict | None = None):
+        """While recording, turn a coordinate tap into an element selector (looked up before
+        the tap changes the screen). Returns a function that records it after the tap."""
+        if not recording(lease_id):
+            return lambda: None
+        try:
+            sel = selector_for_point(await device.ui_nodes(adb), x, y)
+        except AdbError:
+            sel = None
+        if sel is not None and extra:
+            sel.update(extra)
+        if sel is None:
+            step = {"tap_xy": [x, y]} if action == "tap" else {"swipe": {"from": [x, y], "to": [x, y], **(extra or {})}}
+        else:
+            step = {action: sel}
+        return lambda: rec(lease_id, step)
 
     def to_device(lease, x: float, y: float, space: Space) -> tuple[int, int]:
         if space == "screenshot" and lease.screenshot_scale < 1.0:
@@ -103,8 +144,12 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
     async def release_device(lease_id: str, reset: bool = True) -> str:
         """Give the emulator back to the pool. reset=True (default) restores the clean
         snapshot before the next agent gets it."""
+        note = ""
+        if recording(lease_id):
+            recorder.discard(lease_id)
+            note = " (an unsaved recording on this lease was discarded)"
         await pool.release(lease_id, reset=reset)
-        return "released"
+        return "released" + note
 
     @tool
     async def renew_lease(lease_id: str) -> str:
@@ -150,7 +195,9 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         image; space="device": real device pixels (as in ui_tree)."""
         lease, adb = dev(lease_id)
         dx, dy = to_device(lease, x, y, space)
+        record = await rec_point(lease_id, adb, dx, dy, "tap")
         (await adb.shell(f"input tap {dx} {dy}")).check("tap")
+        record()
         return f"tapped device ({dx},{dy})"
 
     @tool
@@ -159,7 +206,9 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         """Long-press at (x, y) for duration_ms."""
         lease, adb = dev(lease_id)
         dx, dy = to_device(lease, x, y, space)
+        record = await rec_point(lease_id, adb, dx, dy, "long_press", {"duration_ms": int(duration_ms)})
         (await adb.shell(f"input swipe {dx} {dy} {dx} {dy} {int(duration_ms)}")).check("long press")
+        record()
         return f"long-pressed device ({dx},{dy})"
 
     @tool
@@ -179,6 +228,12 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         n = nodes[index]
         x, y = n.center
         (await adb.shell(f"input tap {x} {y}")).check("tap")
+        sel = {k: v for k, v in (("text", text), ("id", resource_id), ("desc", content_desc)) if v is not None}
+        if exact:
+            sel["exact"] = True
+        if index:
+            sel["index"] = index
+        rec(lease_id, {"tap": sel})
         extra = f" ({len(nodes)} matches)" if len(nodes) > 1 else ""
         return f"tapped {n.describe().strip()}{extra}"
 
@@ -190,6 +245,7 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         a, b = to_device(lease, x1, y1, space)
         c, d = to_device(lease, x2, y2, space)
         (await adb.shell(f"input swipe {a} {b} {c} {d} {int(duration_ms)}")).check("swipe")
+        rec(lease_id, {"swipe": {"from": [a, b], "to": [c, d], "duration_ms": int(duration_ms)}})
         return f"swiped device ({a},{b}) -> ({c},{d})"
 
     @tool
@@ -200,6 +256,7 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         (await adb.shell(f"input text {device.input_text_arg(text)}")).check("input text")
         if submit:
             await adb.shell("input keyevent KEYCODE_ENTER")
+        rec(lease_id, {"type": {"text": text, "submit": True} if submit else text})
         return "typed"
 
     @tool
@@ -209,6 +266,7 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         _, adb = dev(lease_id)
         code = device.keycode(key)
         (await adb.shell(f"input keyevent {code}")).check("keyevent")
+        rec(lease_id, {"press": key})
         return f"pressed {code}"
 
     # ------------------------------------------------------------ apps
@@ -217,26 +275,8 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
                           base64_data: str | None = None, grant_permissions: bool = True) -> str:
         """Install an APK from exactly one source: server_path (file on the pouledroid server, e.g. a
         shared build directory), url (http/https download), or base64_data (the APK bytes)."""
-        if sum(v is not None for v in (server_path, url, base64_data)) != 1:
-            raise ValueError("give exactly one of server_path, url, base64_data")
         _, adb = dev(lease_id)
-        with tempfile.TemporaryDirectory(dir=cfg.state_dir if Path(cfg.state_dir).is_dir() else None) as td:
-            if server_path:
-                apk = Path(server_path)
-                if not apk.is_file():
-                    raise ValueError(f"{apk} not found on the server")
-            else:
-                apk = Path(td) / "upload.apk"
-                if url:
-                    if not url.startswith(("http://", "https://")):
-                        raise ValueError("url must be http(s)")
-                    await asyncio.to_thread(_download, url, apk)
-                else:
-                    apk.write_bytes(base64.b64decode(base64_data, validate=True))
-            args = ["install", "-r", "-t"] + (["-g"] if grant_permissions else []) + [str(apk)]
-            r = await adb(*args, timeout=300)
-            r.check("adb install")
-            return r.text.strip().splitlines()[-1] if r.text.strip() else "installed"
+        return await install_apk_file(adb, cfg, server_path, url, base64_data, grant_permissions)
 
     @tool
     async def launch_app(lease_id: str, package: str, activity: str | None = None) -> str:
@@ -252,6 +292,7 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         r.check("launch")
         if "Error" in r.text or "No activities found" in r.text:
             raise ValueError(r.text.strip())
+        rec(lease_id, {"launch": {"package": package, "activity": activity} if activity else package})
         return f"launched {package}"
 
     @tool
@@ -260,6 +301,7 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         _, adb = dev(lease_id)
         cmd = f"pm clear {shlex.quote(package)}" if clear_data else f"am force-stop {shlex.quote(package)}"
         (await adb.shell(cmd)).check("stop app")
+        rec(lease_id, {"stop": {"package": package, "clear_data": True} if clear_data else package})
         return "cleared" if clear_data else "stopped"
 
     @tool
@@ -268,6 +310,7 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         _, adb = dev(lease_id)
         r = await adb.shell(f"am start -W -a android.intent.action.VIEW -d {shlex.quote(url)}")
         r.check("open url")
+        rec(lease_id, {"open_url": url})
         return r.text.strip()[-500:]
 
     @tool
@@ -295,8 +338,111 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
             """Run a shell command on the device (adb shell) and return exit code + output."""
             _, adb = dev(lease_id)
             r = await adb.shell(command, timeout=timeout_seconds)
+            if r.rc == 0:
+                rec(lease_id, {"shell": command})
             out = r.text + r.err.decode("utf-8", "replace")
             return f"exit={r.rc}\n{out[-60000:]}"
+
+    # ------------------------------------------------------------ journeys
+    def runner(adb: Adb) -> Runner:
+        async def install(a, path=None, url=None):
+            return await install_apk_file(a, cfg, path, url, None, True)
+        return Runner(adb, install=install, artifacts_dir=cfg.runs_path)
+
+    def with_shot(res: RunResult, text: str) -> list:
+        out: list = [text]
+        if res.screenshot:
+            out.append(Image(data=res.screenshot, format="jpeg"))
+        return out
+
+    @tool
+    async def start_recording(lease_id: str, name: str, description: str = "") -> str:
+        """Start recording a journey on this device. Your following actions (launch_app,
+        tap_element, tap, type_text, press_key, swipe, open_url, shell, run_step) become its
+        steps. Finish with stop_recording."""
+        dev(lease_id)
+        recorder.start(lease_id, name, description)
+        exists = store.path(name).exists()
+        return f"recording {name!r}" + (" (will overwrite the existing journey)" if exists else "")
+
+    @tool(doc_suffix="Actions: " + ", ".join(ACTIONS) + ".")
+    async def run_step(lease_id: str, step: str) -> list:
+        """Run one journey step now, given as YAML, and record it if recording. Useful for
+        checks and waits, e.g. "assert_visible: {text: Welcome}", "wait_for: {id: feed}",
+        "scroll_to: {text: Settings}", "assert_not_visible: Error"."""
+        _, adb = dev(lease_id)
+        j = Journey.from_yaml(f"name: step\nsteps:\n  - {step}" if not step.lstrip().startswith("-")
+                              else f"name: step\nsteps:\n{step}")
+        res = await runner(adb).run(j, screenshot_on_failure=False)
+        if res.ok:
+            for st in j.steps:
+                rec(lease_id, st)
+            return [f"ok ({res.seconds:.1f}s)" + (" - recorded" if recording(lease_id) else "")]
+        return [res.summary(screen_lines=30) + ("\n(not recorded)" if recording(lease_id) else "")]
+
+    @tool
+    async def stop_recording(lease_id: str, save: bool = True, params: dict[str, str] | None = None) -> str:
+        """Stop recording and save the journey. params maps parameter names to values you typed
+        (e.g. {"email": "a@b.c"}): those values are replaced by {{email}} placeholders, with
+        the values kept as defaults. Returns the journey YAML."""
+        j = recorder.stop(lease_id, params)
+        if not save:
+            return "discarded"
+        if not j.steps:
+            return "nothing recorded"
+        path = store.save(j)
+        return f"saved {path}\n\n{j.to_yaml()}"
+
+    @tool
+    async def list_journeys() -> str:
+        """List saved journeys with their description, parameters and step count."""
+        js = store.list()
+        if not js:
+            return f"no journeys yet (stored in {store.root})"
+        return "\n".join(f"{j.name}: {len(j.steps)} steps"
+                         + (f", params {sorted(j.params)}" if j.params else "")
+                         + (f" - {j.description}" if j.description else "") for j in js)
+
+    @tool
+    async def get_journey(name: str) -> str:
+        """Return a journey's YAML, e.g. to repair a failing step with save_journey."""
+        return store.get(name).to_yaml()
+
+    @tool(doc_suffix="Step actions: " + "; ".join(f"{k}: {v}" for k, v in ACTIONS.items()) + ".")
+    async def save_journey(name: str, yaml_text: str) -> str:
+        """Create or replace a journey from YAML (name, description, params, steps). Validated
+        before saving."""
+        j = Journey.from_yaml(yaml_text, name=name)
+        return f"saved {store.save(j)} ({len(j.steps)} steps)"
+
+    @tool
+    async def delete_journey(name: str) -> str:
+        """Delete a saved journey."""
+        store.delete(name)
+        return f"deleted {name}"
+
+    @tool
+    async def run_journey(lease_id: str, name: str, params: dict[str, str] | None = None,
+                          screenshot_on_failure: bool = True) -> list:
+        """Replay a saved journey on your device, deterministically (no AI). Returns PASS with
+        timing, or FAIL with the failing step, the error and the screen at that moment."""
+        _, adb = dev(lease_id)
+        res = await runner(adb).run(store.get(name), params, screenshot_on_failure=screenshot_on_failure)
+        return with_shot(res, res.summary())
+
+    @tool
+    async def run_test_plan(journeys: list[str], params: dict[str, str] | None = None,
+                            apk_server_path: str | None = None, apk_url: str | None = None,
+                            apk_base64: str | None = None, parallel: int = 0,
+                            wait_seconds: int = 600, report: Literal["text", "json"] = "text") -> str:
+        """Run several journeys in parallel, each on its own freshly reset device from the pool
+        (you need no lease). Optionally install an APK on each device first. parallel limits
+        how many run at once (0 = as many as the pool allows). Returns one line per journey and
+        details for failures; failure screenshots are saved on the server. report="json" returns
+        machine-readable results instead (used by `pouledroid run` in CI)."""
+        plan = await run_plan(pool, cfg, store, journeys, params, apk_server_path, apk_url,
+                              apk_base64, parallel, wait_seconds, runner)
+        return json.dumps(plan.as_json()) if report == "json" else plan.text
 
     # ------------------------------------------------------------ http extras
     @mcp.custom_route("/healthz", methods=["GET"])
@@ -308,6 +454,112 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
         return JSONResponse(pool.status())
 
     return mcp
+
+
+async def install_apk_file(adb: Adb, cfg: Config, server_path: str | None = None, url: str | None = None,
+                           base64_data: str | None = None, grant_permissions: bool = True) -> str:
+    if sum(v is not None for v in (server_path, url, base64_data)) != 1:
+        raise ValueError("give exactly one of server_path, url, base64_data")
+    with tempfile.TemporaryDirectory(dir=cfg.state_dir if Path(cfg.state_dir).is_dir() else None) as td:
+        if server_path:
+            apk = Path(server_path)
+            if not apk.is_file():
+                raise ValueError(f"{apk} not found on the server")
+        else:
+            apk = Path(td) / "upload.apk"
+            if url:
+                if not url.startswith(("http://", "https://")):
+                    raise ValueError("url must be http(s)")
+                await asyncio.to_thread(_download, url, apk)
+            else:
+                apk.write_bytes(base64.b64decode(base64_data, validate=True))
+        args = ["install", "-r", "-t"] + (["-g"] if grant_permissions else []) + [str(apk)]
+        r = await adb(*args, timeout=300)
+        r.check("adb install")
+        return r.text.strip().splitlines()[-1] if r.text.strip() else "installed"
+
+
+class PlanResult:
+    def __init__(self, results: list, seconds: float, devices: int):
+        self.results = results  # list[RunResult | (name, error str)]
+        self.seconds = seconds
+        self.devices = devices
+
+    @property
+    def ok(self) -> bool:
+        return all(isinstance(r, RunResult) and r.ok for r in self.results)
+
+    def as_json(self) -> dict:
+        out = []
+        for r in self.results:
+            if isinstance(r, RunResult):
+                f = r.failed_step
+                out.append({"journey": r.journey, "ok": r.ok, "seconds": round(r.seconds, 2),
+                            "serial": r.serial, "steps": len(r.steps),
+                            "failed_step": f.index if f else None, "error": f.error if f else "",
+                            "details": "" if r.ok else r.summary(screen_lines=60)})
+            else:
+                out.append({"journey": r[0], "ok": False, "seconds": 0, "serial": "", "steps": 0,
+                            "failed_step": None, "error": r[1], "details": r[1]})
+        return {"ok": self.ok, "seconds": round(self.seconds, 2), "devices": self.devices, "results": out}
+
+    @property
+    def text(self) -> str:
+        lines, details = [], []
+        for r in self.results:
+            if isinstance(r, RunResult):
+                lines.append(r.summary().splitlines()[0])
+                if not r.ok:
+                    details.append(r.summary(screen_lines=25))
+            else:
+                name, err = r
+                lines.append(f"ERROR {name}  {err}")
+        passed = sum(1 for r in self.results if isinstance(r, RunResult) and r.ok)
+        lines.append(f"{passed}/{len(self.results)} passed in {self.seconds:.1f}s "
+                     f"on {self.devices} device(s)")
+        if details:
+            lines += ["", "Failures:"] + details
+        return "\n".join(lines)
+
+
+async def run_plan(pool: Pool, cfg: Config, store: JourneyStore, names: list[str],
+                   params: dict | None, apk_server_path: str | None, apk_url: str | None,
+                   apk_base64: str | None, parallel: int, wait_seconds: int, make_runner) -> PlanResult:
+    import time as _time
+
+    if not names:
+        raise ValueError("give at least one journey name")
+    journeys = [store.get(n) for n in names]  # fail fast on unknown names
+    apk = [v for v in (apk_server_path, apk_url, apk_base64) if v]
+    if len(apk) > 1:
+        raise ValueError("give at most one of apk_server_path, apk_url, apk_base64")
+    limit = parallel if parallel > 0 else pool.capacity
+    sem = asyncio.Semaphore(limit)
+    serials: set[str] = set()
+    t0 = _time.monotonic()
+
+    async def one(j: Journey):
+        async with sem:
+            try:
+                lease, inst = await pool.acquire(label=f"test plan: {j.name}", wait_s=wait_seconds)
+            except PoolError as e:
+                return (j.name, str(e))
+            serials.add(inst.serial)
+            try:
+                adb = pool.backend.adb(inst)
+                if apk:
+                    await install_apk_file(adb, cfg, apk_server_path, apk_url, apk_base64)
+                return await make_runner(adb).run(j, params, screenshot_on_failure=True)
+            except (AdbError, ValueError, OSError) as e:
+                return (j.name, f"setup failed: {e}")
+            finally:
+                try:
+                    await pool.release(lease.id, reset=True)
+                except PoolError:
+                    pass
+
+    results = await asyncio.gather(*(one(j) for j in journeys))
+    return PlanResult(list(results), _time.monotonic() - t0, len(serials))
 
 
 def _download(url: str, dest: Path) -> None:

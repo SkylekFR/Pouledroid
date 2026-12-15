@@ -70,6 +70,9 @@ class Config:
     headless: bool = True
     extra_args: list[str] = field(default_factory=lambda: ["-no-metrics"])
 
+    # --- Journeys ---
+    journeys_dir: str = ""  # default: <state_dir>/journeys; point it at your repo to commit them
+
     # --- Tools ---
     allow_shell: bool = True
     screenshot_max_side: int = 1280
@@ -82,6 +85,14 @@ class Config:
     def adb_bin(self) -> str:
         p = platforms.exe(Path(self.sdk_root) / "platform-tools" / "adb")
         return p if Path(p).exists() else "adb"
+
+    @property
+    def journeys_path(self) -> Path:
+        return Path(self.journeys_dir) if self.journeys_dir else Path(self.state_dir) / "journeys"
+
+    @property
+    def runs_path(self) -> Path:
+        return Path(self.state_dir) / "runs"
 
     @property
     def snapshot_dir(self) -> Path:

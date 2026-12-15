@@ -34,7 +34,8 @@ class FakeAdb:
 
 
 class FakeBackend:
-    def __init__(self, boot_delay=0.01, fail_reset=False):
+    def __init__(self, boot_delay=0.01, fail_reset=False, adb_factory=None):
+        self.adb_factory = adb_factory
         self.boot_delay = boot_delay
         self.fail_reset = fail_reset
         self.booted = 0
@@ -69,6 +70,9 @@ class FakeBackend:
         self._alive.discard(port)
 
     def adb(self, inst):
+        if self.adb_factory:
+            # one fake device per emulator instance, so its screen state persists
+            return inst.meta.setdefault("device", self.adb_factory(inst))
         return FakeAdb(inst)
 
 

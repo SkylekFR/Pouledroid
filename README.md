@@ -118,6 +118,53 @@ sudo ./install.sh --api 34 --variant google_apis --memory 2048 --max auto --warm
 
 The installer can be run again safely. It installs Java, the Android SDK (cmdline-tools, emulator, platform-tools, system image) under `/opt/pouledroid`, creates the AVD under `/var/lib/pouledroid/avd`, cold-boots it once to save the `pouledroid-clean` snapshot (animations off, lock screen disabled, screen always on), writes `/etc/pouledroid/config.toml` with a random token, and starts the `pouledroid` systemd service under a dedicated `pouledroid` user.
 
+## Journeys: record once, replay without AI
+
+A journey is a user flow (open the app, tap Connect, type an email, check the welcome screen) that an agent records **once**. pouledroid then replays it deterministically, with no AI in the loop: replays are fast, repeatable, and cost the tokens of a single tool call.
+
+**1. Record.** Tell your agent something like *"record a journey called login: open the app, sign in with qa@example.com, check the welcome screen"*. It calls `start_recording`, drives the app as usual, adds checks with `run_step` (`assert_visible: {text: Welcome}`), then calls `stop_recording`. Taps are stored as **element selectors** (resource id, text, description), not coordinates, so the journey survives layout changes. Values passed as `params` (an email, a password) become `{{placeholders}}`.
+
+**2. Replay.** `run_journey(lease_id, "login")` returns `PASS login 6.2s (9 steps)`, or the failing step, the error and the screen at that moment:
+
+```
+FAIL login  10.4s  on emulator-5556
+  step 3: {tap: {text: Connect}}
+  error: element [text='Connect'] not found after 10s
+  screen at failure:
+    [2] TextView text="Welcome back" @(540,350)
+    [4] Button text="Sign in" id=login {clickable} @(540,1075)
+```
+
+From that output, the agent fixes just the broken step (`get_journey` → `save_journey`) instead of redoing the whole flow.
+
+**3. Test plans, in parallel.** `run_test_plan(["login", "checkout", "settings"], apk_server_path=...)` gives each journey its **own freshly reset emulator** from the pool, installs the APK, and runs all of them at once. With 20 journeys and 4 emulators, four run at a time, each from a clean snapshot.
+
+**4. CI, with no AI at all.**
+
+```bash
+pouledroid run --apk app/build/outputs/apk/debug/app-debug.apk --junit report.xml       # every journey
+pouledroid run login checkout --param email=ci@example.com --server http://emu-box:8765/mcp --token $TOKEN
+```
+
+The exit code is non-zero on failure, and the JUnit XML works with GitHub Actions, GitLab and Jenkins. Failure screenshots and screen dumps are saved in `<state_dir>/runs/`.
+
+**The format** is plain YAML: commit it next to your app. Set `journeys_dir` in `config.toml` to a folder in your repo. Example: [`examples/journeys/login.yaml`](examples/journeys/login.yaml).
+
+| Step | Meaning |
+|---|---|
+| `launch: com.app` or `{package, activity, clear_data}` | Start the app and wait until it is in the foreground |
+| `tap: Sign in` or `{text / id / desc, exact, index}` | Wait for an element, then tap its center |
+| `type: text` or `{text, into: selector, submit}` | Type, optionally into a field first |
+| `press: back` | Key: back, home, enter, … or `KEYCODE_*` |
+| `swipe: {direction: up}` or `{from: [x,y], to: [x,y]}` | Swipe (direction = finger movement) |
+| `scroll_to: {text: Settings, direction: down}` | Swipe until the element shows up |
+| `wait_for`, `assert_visible`, `assert_not_visible` | Wait for, or check, elements |
+| `long_press`, `tap_xy`, `stop`, `open_url`, `install`, `shell`, `sleep` | The rest |
+
+Any step can take `timeout: <seconds>` and `optional: true` (for example, a cookie banner that only appears sometimes). Selectors match case-insensitive substrings unless `exact: true`.
+
+Replays use UI Automator through adb, so they work on any APK, without the app's source code. Each lookup takes about a second, because of the UI dump. Exporting journeys to Espresso, UI Automator or Maestro is a possible next step.
+
 ## Tools exposed to agents
 
 | Tool | Purpose |
@@ -136,6 +183,9 @@ The installer can be run again safely. It installs Java, the Android SDK (cmdlin
 | `launch_app`, `stop_app(clear_data)`, `open_url`, `list_packages` | App control and deep links |
 | `logcat(lease_id, lines, filter, clear)` | Read device logs |
 | `shell(lease_id, command)` | Run `adb shell`. Set `allow_shell = false` to remove this tool |
+| `start_recording`, `stop_recording`, `run_step` | Record a journey; `run_step` runs (and records) one step, e.g. a check |
+| `run_journey`, `run_test_plan` | Replay one journey, or many in parallel on fresh devices |
+| `list_journeys`, `get_journey`, `save_journey`, `delete_journey` | Manage journeys |
 
 The server also sends MCP `instructions` that describe the acquire → use → release workflow, so agents follow it without extra prompting.
 
@@ -143,6 +193,7 @@ The server also sends MCP `instructions` that describe the acquire → use → r
 
 ```bash
 pouledroid status                 # who holds which device
+pouledroid run --junit report.xml # replay every journey (CI)
 pouledroid doctor                 # check KVM, SDK, AVD, snapshot, token
 pouledroid client-config --host my-server.example.com   # print client snippets
 journalctl -u pouledroid -f       # logs; emulator logs in /var/lib/pouledroid/logs
