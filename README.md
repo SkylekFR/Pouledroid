@@ -66,17 +66,18 @@ pouledroid runs the emulators as one pool, on your machine or on a server, and *
 |---|---|
 | Agents fight over one device | Each `acquire_device` returns a lease; the device belongs to that agent alone until `release_device`. |
 | One emulator per agent eats RAM | N agents share M < N emulators. Extra agents queue until a device is free. Agents mostly "think", so a device can serve many agents in turn. |
-| Dirty state between agents | When a lease ends, the device reloads a clean snapshot in seconds. No reinstall, no cold boot. |
+| Dirty state between agents | When a lease ends, the emulator is restarted from the clean snapshot: a snapshot boot, not a cold boot, and no reinstall. |
 | N copies of an AVD on disk | Every instance runs the **same** AVD in `-read-only` mode from one shared snapshot. |
+| A device handed out with no network | After each boot and reset, pouledroid waits until the device has a route and resolves a name (`network_check`); an emulator whose network stays down is replaced. |
 | Emulators left running for nothing | Idle emulators above `min_warm` are stopped after `idle_shutdown_s`. |
 | An agent crashes and keeps its device | Leases expire after `lease_ttl_s` without a tool call and the device goes back to the pool. |
 | Full emulator, not a cut-down build | Standard Google system image with the stock emulator; `adb shell` is available to agents. |
 | Same memory pages in every guest | Optional `--ksm` turns on kernel same-page merging, which can merge identical guest pages across emulators (costs some CPU). |
 
 ```
- agent 1 ─┐                       ┌─ emulator-5554  (leased to agent 1)
- agent 2 ─┼── MCP over HTTP ──► pouledroid ┼─ emulator-5556  (leased to agent 3)
- agent 3 ─┤                     pool  ├─ emulator-5558  (idle, warm)
+ agent 1 ─┐                       ┌─ emulator-5584  (leased to agent 1)
+ agent 2 ─┼── MCP over HTTP ──► pouledroid ┼─ emulator-5582  (leased to agent 3)
+ agent 3 ─┤                     pool  ├─ emulator-5580  (idle, warm)
  agent 4 ─┘                       └─ agent 4 waits in the queue…
             all instances: same read-only AVD + clean snapshot
 ```
@@ -217,6 +218,18 @@ pouledroid client-config --host my-server.example.com   # print client snippets
 journalctl -u pouledroid -f       # logs; emulator logs in /var/lib/pouledroid/logs
 sudo systemctl restart pouledroid # after editing /etc/pouledroid/config.toml
 ```
+
+**Resets.** A read-only emulator cannot reload a snapshot in place, so a reset stops the emulator and starts it again on the same port from the `pouledroid-clean` snapshot. That is a snapshot boot plus the network check below: much shorter than a cold boot, but longer than an in-place snapshot load. Set `reset_on_release = false` if agents can live with each other's leftovers.
+
+**Network check.** Emulators cloned from one snapshot sometimes come up with a dead Wi-Fi link. Before leasing a device, pouledroid checks that it has a route (`ip route get 8.8.8.8`) and resolves `network_check_host`; while it does not, it restarts the device's Wi-Fi (`svc wifi disable`, then `enable`). After `network_timeout_s` it stops that emulator and boots a fresh one (up to three starts). In `config.toml`:
+
+```toml
+network_check = true                               # false for offline test setups
+network_timeout_s = 90
+network_check_host = "connectivitycheck.gstatic.com"
+```
+
+**Ports.** pouledroid takes console ports from the top of adb's range downwards (5584, 5582, …) and skips ports already in use, so it stays out of the way of Android Studio's emulators, which start at 5554.
 
 To change what every device starts from (preinstalled apps, a signed-in account, locale), stop the service, boot the AVD writable, set it up, save the `pouledroid-clean` snapshot again, and restart. `pouledroid prepare` automates the default version of this.
 

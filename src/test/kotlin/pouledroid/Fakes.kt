@@ -42,6 +42,7 @@ class FakeAdb(override val serial: String = "emulator-5554") : Adb {
 class FakeBackend(
     private val bootDelayMillis: Long = 10,
     private val failReset: Boolean = false,
+    private val resetDelayMillis: Long = 5,
     private val adbFactory: (Instance) -> Adb = { FakeAdb(it.serial) },
 ) : Backend {
     @Volatile var booted = 0
@@ -61,11 +62,15 @@ class FakeBackend(
         return Instance(port)
     }
 
-    override suspend fun reset(instance: Instance) {
-        delay(5)
+    /** Like the real backend, a reset restarts the emulator: a new instance on the same port. */
+    override suspend fun reset(instance: Instance): Instance {
+        alive -= instance.port // stopped first, so the pool must not take it for a crash meanwhile
+        delay(resetDelayMillis)
         if (failReset) throw RuntimeException("boom")
         synchronized(this) { resets++ }
         adbs.remove(instance.port) // like the clean snapshot: a fresh device
+        alive += instance.port
+        return Instance(instance.port)
     }
 
     override suspend fun stop(instance: Instance) {

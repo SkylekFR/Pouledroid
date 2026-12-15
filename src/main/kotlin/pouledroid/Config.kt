@@ -47,6 +47,12 @@ data class Config(
     val bootTimeoutSeconds: Int = 300,
     /** Restore the clean snapshot between two agents. */
     val resetOnRelease: Boolean = true,
+    /** After each boot and reset, wait until the device can route and resolve a name before leasing it. */
+    val networkCheck: Boolean = true,
+    /** An emulator whose network is still down after this long is replaced. */
+    val networkTimeoutSeconds: Int = 90,
+    /** The name resolved by the network check. */
+    val networkCheckHost: String = "connectivitycheck.gstatic.com",
 
     // Emulator flags
     val gpu: String = "swiftshader_indirect",
@@ -106,6 +112,7 @@ data class Config(
             "host", "port", "token", "sdk_root", "avd_home", "avd_name", "snapshot", "state_dir",
             "max_emulators", "min_warm", "memory_mb", "cores", "ram_reserve_mb", "base_port",
             "lease_ttl_s", "idle_shutdown_s", "boot_timeout_s", "reset_on_release",
+            "network_check", "network_timeout_s", "network_check_host",
             "gpu", "headless", "extra_args", "journeys_dir", "allow_shell", "screenshot_max_side",
         )
 
@@ -150,6 +157,9 @@ data class Config(
                 idleShutdownSeconds = v.int("idle_shutdown_s", d.idleShutdownSeconds),
                 bootTimeoutSeconds = v.int("boot_timeout_s", d.bootTimeoutSeconds),
                 resetOnRelease = v.bool("reset_on_release", d.resetOnRelease),
+                networkCheck = v.bool("network_check", d.networkCheck),
+                networkTimeoutSeconds = v.int("network_timeout_s", d.networkTimeoutSeconds),
+                networkCheckHost = v.string("network_check_host", d.networkCheckHost),
                 gpu = v.string("gpu", d.gpu),
                 headless = v.bool("headless", d.headless),
                 extraArgs = v.list("extra_args", d.extraArgs),
