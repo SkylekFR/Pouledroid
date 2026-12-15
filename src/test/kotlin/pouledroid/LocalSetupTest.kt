@@ -4,6 +4,7 @@ import kotlinx.coroutines.test.runTest
 import pouledroid.android.Downloader
 import pouledroid.android.SdkCommandRunner
 import pouledroid.android.extractZip
+import pouledroid.domain.SetupException
 import pouledroid.setup.LocalOptions
 import pouledroid.setup.localSetup
 import java.net.ServerSocket
@@ -28,6 +29,8 @@ import kotlin.test.assertTrue
 /** Stands in for sdkmanager/avdmanager, the download and the snapshot boot. */
 class SetupHarness(val tmp: Path) {
     val calls = mutableListOf<List<String>>()
+    /** Packages that sdkmanager pretends not to know. */
+    val unavailable = mutableSetOf<String>()
     val downloads = mutableListOf<String>()
     val home = tmp / "home"
 
@@ -41,11 +44,16 @@ class SetupHarness(val tmp: Path) {
 
     private val runner = SdkCommandRunner { command, environment, _, _ ->
         calls += command
+        command.firstOrNull { it in unavailable }?.let { throw SetupException("sdkmanager --install failed: Failed to find package '$it'") }
+        if ("sdkmanager" in command[0] && "--install" in command) {
+            command.filter { it.startsWith("system-images;") }.forEach { sdk.resolve(it.replace(';', '/')).createDirectories() }
+        }
         if ("avdmanager" in command[0]) {
             val avdHome = Path(environment.getValue("ANDROID_AVD_HOME"))
-            (avdHome / "pouledroid-base.avd").createDirectories()
-            (avdHome / "pouledroid-base.ini").writeText("path=x\n")
-            (avdHome / "pouledroid-base.avd" / "config.ini").writeText("hw.ramSize=1536\nhw.keyboard=no\n")
+            val name = command[command.indexOf("-n") + 1]
+            (avdHome / "$name.avd").createDirectories()
+            (avdHome / "$name.ini").writeText("path=x\n")
+            (avdHome / "$name.avd" / "config.ini").writeText("hw.ramSize=1536\nhw.keyboard=no\n")
         }
         ""
     }
@@ -103,6 +111,55 @@ class LocalSetupTest {
         val install = harness.calls.first { "sdkmanager" in it[0] && "--install" in it }
         assertTrue(install.any { it.startsWith("system-images;android-35;google_apis;") })
     }
+
+    @Test
+    fun `the light profile slims the same image, on a smaller screen with less RAM`() = runTest {
+        val config = harness.setup(LocalOptions(EmulatorProfile.LIGHT, sdk = harness.sdk))
+        assertEquals("light", config.profile)
+        assertEquals("pouledroid-light", config.avdName)
+        assertEquals(1536, config.memoryMb)
+        val create = harness.calls.first { "avdmanager" in it[0] }
+        assertTrue(create.contains(systemImageName(34, "google_apis")), create.toString())
+        assertTrue(harness.calls.none { "sdkmanager" in it[0] }, "the standard image was already installed")
+        val ini = (config.avdHome / "pouledroid-light.avd" / "config.ini").readText()
+        assertContains(ini, "hw.lcd.width=720")
+        assertContains(ini, "hw.lcd.height=1280")
+        assertContains(ini, "disk.dataPartition.size=4G")
+        assertContains(ini, "hw.ramSize=1536")
+        assertTrue("-lowram" in pouledroid.android.EmulatorBackend(config).command(5554))
+        assertTrue("-lowram" !in pouledroid.android.EmulatorBackend(config.copy(profile = "standard")).command(5554))
+        assertTrue(config.snapshotDir.exists())
+    }
+
+    @Test
+    fun `ATD images fall back to an older API level when one does not exist`() = runTest {
+        harness.unavailable += systemImageName(34, "aosp_atd")
+        val config = harness.setup(LocalOptions(EmulatorProfile.LIGHT, variant = "aosp_atd", sdk = harness.sdk))
+        val create = harness.calls.first { "avdmanager" in it[0] }
+        assertTrue(create.contains(systemImageName(33, "aosp_atd")), create.toString())
+        assertEquals("pouledroid-light", config.avdName)
+    }
+
+    @Test
+    fun `an explicit API level is not replaced by another one`() = runTest {
+        harness.unavailable += systemImageName(31, "aosp_atd")
+        val error = kotlin.test.assertFailsWith<SetupException> {
+            harness.setup(LocalOptions(EmulatorProfile.LIGHT, api = 31, variant = "aosp_atd", sdk = harness.sdk))
+        }
+        assertContains(error.message!!, "android-31;aosp_atd")
+    }
+
+    @Test
+    fun `switching profile keeps the other AVD`() = runTest {
+        harness.setup(LocalOptions(sdk = harness.sdk))
+        val config = harness.setup(LocalOptions(EmulatorProfile.LIGHT, sdk = harness.sdk, reconfigure = true))
+        assertEquals("pouledroid-light", config.avdName)
+        assertTrue((config.avdHome / "pouledroid-base.ini").exists())
+        assertTrue((config.avdHome / "pouledroid-light.ini").exists())
+        assertEquals(2, harness.calls.count { "avdmanager" in it[0] })
+    }
+
+    private fun systemImageName(api: Int, variant: String) = pouledroid.android.systemImage(api, variant)
 
     @Test
     fun `programs extracted from a zip are executable`() {

@@ -1,6 +1,7 @@
 package pouledroid.setup
 
 import pouledroid.Config
+import pouledroid.EmulatorProfile
 import pouledroid.Platform
 import pouledroid.android.AndroidSdk
 import pouledroid.android.Downloader
@@ -15,13 +16,13 @@ import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.writeText
 
-const val AVD_NAME = "pouledroid-base"
-
 /** The choices of `pouledroid local`. */
 data class LocalOptions(
-    val api: Int = 34,
-    val variant: String = "google_apis",
-    val memoryMb: Int = 2048,
+    val profile: EmulatorProfile = EmulatorProfile.STANDARD,
+    /** Overrides of the profile's API level, image variant and guest RAM. */
+    val api: Int? = null,
+    val variant: String? = null,
+    val memoryMb: Int? = null,
     val maxEmulators: String = "auto",
     val warm: Int = 1,
     val port: Int = 8765,
@@ -52,12 +53,13 @@ fun localConfigValues(options: LocalOptions, sdk: Path, home: Path): Map<String,
     "token" to "",
     "sdk_root" to sdk.toString(),
     "avd_home" to (home / "avd").toString(),
-    "avd_name" to AVD_NAME,
+    "profile" to options.profile.id,
+    "avd_name" to options.profile.avdName,
     "snapshot" to "pouledroid-clean",
     "state_dir" to home.toString(),
     "max_emulators" to (options.maxEmulators.toIntOrNull()?.toString() ?: "auto"),
     "min_warm" to options.warm,
-    "memory_mb" to options.memoryMb,
+    "memory_mb" to (options.memoryMb ?: options.profile.memoryMb),
     "cores" to 2,
     "ram_reserve_mb" to 6144, // leave room for the IDE, the browser and the agents themselves
     "idle_shutdown_s" to 600,
@@ -65,6 +67,34 @@ fun localConfigValues(options: LocalOptions, sdk: Path, home: Path): Map<String,
     "headless" to !options.showWindows,
     "gpu" to if (options.showWindows) "auto" else "swiftshader_indirect",
 )
+
+private fun installMissing(sdk: AndroidSdk, missing: List<String>) {
+    if (missing.isEmpty()) return
+    say("Installing ${missing.joinToString(", ")} (a system image is about 1.5 GB, be patient)")
+    sdk.install(missing)
+}
+
+/**
+ * Installs the first of [images] that sdkmanager can install (ATD images don't exist for every API
+ * level on every processor) and returns it. Already installed images are taken as they are.
+ */
+fun installFirstAvailable(sdk: AndroidSdk, images: List<String>): String {
+    images.firstOrNull { sdk.missingPackages(it).none { p -> p == it } }?.let {
+        installMissing(sdk, sdk.missingPackages(it))
+        return it
+    }
+    var failure: pouledroid.domain.SetupException? = null
+    for (image in images) {
+        try {
+            installMissing(sdk, sdk.missingPackages(image))
+            return image
+        } catch (e: pouledroid.domain.SetupException) {
+            failure = e
+            if (image != images.last()) say("$image could not be installed, trying the next one")
+        }
+    }
+    throw failure!!
+}
 
 /**
  * `pouledroid local`: from a developer machine to a ready emulator pool.
@@ -100,17 +130,18 @@ suspend fun localSetup(
     )
     say("Android SDK: ${sdk.root}")
     // An existing AVD keeps whatever system image it was created with.
-    val image = if (sdk.hasAvd(config.avdName)) null else systemImage(options.api, options.variant)
-    val missing = sdk.missingPackages(image)
-    if (missing.isNotEmpty()) {
-        say("Installing ${missing.joinToString(", ")} (the system image is about 1.5 GB, be patient)")
-        sdk.install(missing)
-    }
-    if (image != null) {
-        say("Creating AVD ${config.avdName} in ${sdk.avdHome}")
+    if (!sdk.hasAvd(config.avdName)) {
+        val profile = config.emulatorProfile
+        val variant = options.variant ?: profile.variant
+        val apis = options.api?.let(::listOf) ?: EmulatorProfile.apiCandidates(variant, profile.api)
+        val images = apis.map { systemImage(it, variant) }
+        val image = installFirstAvailable(sdk, images)
+        say("Creating AVD ${config.avdName} ($image) in ${sdk.avdHome}")
         sdk.createAvd(config.avdName, image)
+    } else {
+        installMissing(sdk, sdk.missingPackages(null))
     }
-    sdk.configureAvd(config.avdName, config.memoryMb)
+    sdk.configureAvd(config.avdName, config.memoryMb, config.emulatorProfile.hardware)
 
     if (!config.snapshotDir.exists()) {
         say("Booting the AVD once to create the clean snapshot (2 to 10 minutes the first time)")

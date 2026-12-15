@@ -18,6 +18,34 @@ import kotlin.test.assertNull
 
 class DeviceTest {
     @Test
+    fun `slimming disables the background apps the image has, and nothing else`() = runTest {
+        val adb = object : pouledroid.android.Adb {
+            override val serial = "emulator-5554"
+            val calls = mutableListOf<String>()
+            override suspend fun run(vararg args: String, timeoutSeconds: Double): pouledroid.android.CommandResult {
+                val command = args.drop(1).joinToString(" ")
+                calls += command
+                return when {
+                    command == "pm list packages -e" -> pouledroid.android.CommandResult(
+                        0, "package:com.google.android.youtube\npackage:com.example.app\npackage:com.google.android.gms\n",
+                    )
+                    command.startsWith("pm disable-user") -> pouledroid.android.CommandResult(
+                        0, "Package ${command.substringAfterLast(' ')} new state: disabled-user\n",
+                    )
+                    else -> pouledroid.android.CommandResult(0, "")
+                }
+            }
+        }
+        assertEquals(listOf("com.google.android.youtube"), pouledroid.android.slimDevice(adb))
+        assertEquals(1, adb.calls.count { it.startsWith("pm disable-user") })
+        assertContains(adb.calls.joinToString("\n"), "background_process_limit 4")
+        // what an app under test may need is never on the list
+        for (kept in listOf("com.google.android.gms", "com.google.android.webview", "com.android.chrome", "com.android.camera2")) {
+            kotlin.test.assertFalse(kept in pouledroid.android.SLIM_PACKAGES, kept)
+        }
+    }
+
+    @Test
     fun `parses the UI and finds elements with selectors`() {
         val nodes = parseUiXml(UI_XML)
         assertEquals(3, nodes.size)

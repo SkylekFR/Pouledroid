@@ -7,9 +7,13 @@
 #   sudo ./install.sh [options]
 #
 # Options (all optional):
-#   --api N            Android API level of the system image          (default 34)
-#   --variant V        google_apis | google_apis_playstore | default   (default google_apis)
-#   --memory MB        guest RAM per emulator                          (default 2048)
+#   --profile P        standard: stock Google APIs image                (default standard)
+#                      light: the same image slimmed (low-RAM device, 720x1280 screen,
+#                      background apps disabled): more emulators per server
+#   --api N            Android API level of the system image   (default 34)
+#   --variant V        google_apis | google_apis_playstore | default | aosp_atd | google_atd
+#                      (*_atd: Automated Test Device images; falls back to older API levels)
+#   --memory MB        guest RAM per emulator                  (default 2048; light: 1536)
 #   --max N|auto       max concurrent emulators                        (default auto)
 #   --warm N           emulators kept booted and idle                  (default 1)
 #   --port P           MCP HTTP port                                   (default 8765)
@@ -21,7 +25,7 @@
 # Environment: POULEDROID_ZIP (a release zip URL or file, instead of the latest release)
 set -euo pipefail
 
-API=34; VARIANT=google_apis; MEMORY=2048; MAX=auto; WARM=1; PORT=8765; BIND=0.0.0.0
+PROFILE=""; API=""; VARIANT=""; MEMORY=""; MAX=auto; WARM=1; PORT=8765; BIND=0.0.0.0
 KSM=0; SERVICE=1
 REPO="${POULEDROID_REPO:-https://github.com/SkylekFR/Pouledroid.git}"
 ZIP="${POULEDROID_ZIP:-https://github.com/SkylekFR/Pouledroid/releases/latest/download/pouledroid.zip}"
@@ -29,6 +33,7 @@ CMDLINE_TOOLS_VERSION="${CMDLINE_TOOLS_VERSION:-13114758}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile) PROFILE="$2"; shift 2;;
     --api) API="$2"; shift 2;;
     --variant) VARIANT="$2"; shift 2;;
     --memory) MEMORY="$2"; shift 2;;
@@ -39,7 +44,7 @@ while [[ $# -gt 0 ]]; do
     --ksm) KSM=1; shift;;
     --no-service) SERVICE=0; shift;;
     --repo) REPO="$2"; shift 2;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -52,7 +57,22 @@ AVD_HOME=$STATE/avd
 CONF_DIR=/etc/pouledroid
 CONF=$CONF_DIR/config.toml
 SVC_USER=pouledroid
-AVD_NAME=pouledroid-base
+
+# Each profile has its own AVD and snapshot: switching profile keeps the other one on disk.
+# A rerun without --profile keeps the profile already configured.
+PROFILE_GIVEN=$PROFILE; MEMORY_GIVEN=$MEMORY
+[[ -z $PROFILE && -f $CONF ]] && PROFILE=$(sed -n 's/^profile = "\(.*\)"/\1/p' "$CONF")
+PROFILE=${PROFILE:-standard}
+LCD=""
+case "$PROFILE" in
+  standard) AVD_NAME=pouledroid-base;  MEMORY=${MEMORY:-2048}; DATA=6G;;
+  light)    AVD_NAME=pouledroid-light; MEMORY=${MEMORY:-1536}; DATA=4G; LCD="720 1280 320";;
+  *) echo "unknown profile: $PROFILE (use standard or light)" >&2; exit 2;;
+esac
+VARIANT=${VARIANT:-google_apis}
+# ATD images don't exist for every API level: fall back to older ones (same rule as `pouledroid local`).
+APIS=${API:-34}
+if [[ $VARIANT == *_atd ]]; then APIS=$(seq "${API:-34}" -1 30 | tr '\n' ' '); fi
 
 say()  { printf '\n\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -142,14 +162,22 @@ if [[ ! -x $SDKMANAGER ]]; then
   rm -rf "$tmp"
 fi
 
-IMAGE="system-images;android-${API};${VARIANT};${ABI}"
-say "Installing emulator, platform-tools and $IMAGE (several GB, be patient)"
+say "Installing emulator and platform-tools"
 yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
-"$SDKMANAGER" --sdk_root="$SDK" --install "platform-tools" "emulator" "$IMAGE" >/dev/null
+"$SDKMANAGER" --sdk_root="$SDK" --install "platform-tools" "emulator" >/dev/null
 
 # ---------------------------------------------------------------- 5. AVD
+# An existing AVD keeps the system image it was made with.
 if [[ ! -f $AVD_HOME/$AVD_NAME.ini ]]; then
-  say "Creating AVD $AVD_NAME"
+  IMAGE=""
+  for api in $APIS; do
+    candidate="system-images;android-${api};${VARIANT};${ABI}"
+    say "Installing $candidate (about 1.5 GB, be patient)"
+    if "$SDKMANAGER" --sdk_root="$SDK" --install "$candidate" >/dev/null; then IMAGE=$candidate; break; fi
+    warn "$candidate could not be installed"
+  done
+  [[ -n $IMAGE ]] || die "no system image could be installed (tried API $APIS, variant $VARIANT)"
+  say "Creating AVD $AVD_NAME ($IMAGE)"
   echo no | "$AVDMANAGER" create avd -n "$AVD_NAME" -k "$IMAGE" -d pixel_6 --force >/dev/null
 fi
 CFG_INI=$AVD_HOME/$AVD_NAME.avd/config.ini
@@ -162,7 +190,11 @@ setini hw.audioInput no
 setini hw.audioOutput no
 setini hw.camera.back none
 setini hw.camera.front none
-setini disk.dataPartition.size 6G
+setini disk.dataPartition.size "$DATA"
+if [[ -n $LCD ]]; then
+  read -r LCD_W LCD_H LCD_DPI <<<"$LCD"
+  setini hw.lcd.width "$LCD_W"; setini hw.lcd.height "$LCD_H"; setini hw.lcd.density "$LCD_DPI"
+fi
 setini fastboot.forceColdBoot no
 
 # ---------------------------------------------------------------- 6. pouledroid itself
@@ -204,6 +236,7 @@ token = "$TOKEN"
 
 sdk_root = "$SDK"
 avd_home = "$AVD_HOME"
+profile = "$PROFILE"
 avd_name = "$AVD_NAME"
 snapshot = "pouledroid-clean"
 state_dir = "$STATE"
@@ -223,6 +256,11 @@ headless = true
 allow_shell = true
 screenshot_max_side = 1280
 EOF
+else
+  # Keep the token and any edits; follow a new --profile or --memory.
+  setconf() { if grep -q "^$1 = " "$CONF"; then sed -i "s|^$1 = .*|$1 = $2|" "$CONF"; else echo "$1 = $2" >> "$CONF"; fi; }
+  if [[ -n $PROFILE_GIVEN ]]; then setconf profile "\"$PROFILE\""; setconf avd_name "\"$AVD_NAME\""; fi
+  if [[ -n $PROFILE_GIVEN || -n $MEMORY_GIVEN ]]; then setconf memory_mb "$MEMORY"; fi
 fi
 chown -R "$SVC_USER:$SVC_USER" "$STATE" "$SDK"
 chown root:"$SVC_USER" "$CONF"; chmod 640 "$CONF"

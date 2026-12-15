@@ -7,20 +7,28 @@ import com.github.ajalt.clikt.core.requireObject
 import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
+import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.path
 import kotlinx.coroutines.runBlocking
 import pouledroid.Platform
 import pouledroid.domain.PouledroidException
+import pouledroid.EmulatorProfile
 import pouledroid.setup.LocalOptions
 import pouledroid.setup.localSetup
 
 /** `pouledroid local`: set up on the first run, then serve the pool on this machine. */
 class LocalCommand : CliktCommand(name = "local") {
     private val global by requireObject<GlobalOptions>()
-    private val api by option(help = "Android API level").int().default(34)
-    private val variant by option(help = "google_apis | google_apis_playstore | default").default("google_apis")
-    private val memory by option(help = "guest RAM per emulator, in MB").int().default(2048)
+    private val profile by option(
+        help = "standard: stock Google APIs image (default). light: the same image slimmed (low-RAM device, " +
+            "1.5 GB, 720x1280 screen, background apps disabled): more emulators per machine",
+    ).choice(*EmulatorProfile.ids.toTypedArray()).default(EmulatorProfile.STANDARD.id)
+    private val api by option(help = "Android API level (default 34)").int()
+    private val variant by option(
+        help = "system image: google_apis, google_apis_playstore, default, aosp_atd, google_atd (default: from the profile)",
+    )
+    private val memory by option(help = "guest RAM per emulator, in MB (default: 2048, 1536 for light)").int()
     private val max by option(help = "most emulators running at once, or auto").default("auto")
     private val warm by option(help = "emulators kept booted and idle").int().default(1)
     private val port by option(help = "port of the MCP server").int().default(8765)
@@ -32,7 +40,7 @@ class LocalCommand : CliktCommand(name = "local") {
     override fun help(context: Context) = "Set up (first run) and run the pool on this machine."
 
     override fun run() {
-        val options = LocalOptions(api, variant, memory, max, warm, port, showWindows, sdk, reconfigure)
+        val options = LocalOptions(EmulatorProfile.of(profile), api, variant, memory, max, warm, port, showWindows, sdk, reconfigure)
         val config = try {
             runBlocking { localSetup(options, configPath = global.configFile ?: (Platform.localDir.resolve("config.toml"))) }
         } catch (e: PouledroidException) {

@@ -165,12 +165,12 @@ class AndroidSdk(
         )
     }
 
-    fun configureAvd(name: String, memoryMb: Int) = setIni(
+    fun configureAvd(name: String, memoryMb: Int, hardware: Map<String, String> = emptyMap()) = setIni(
         avdHome / "$name.avd" / "config.ini",
         mapOf(
             "hw.ramSize" to "$memoryMb", "hw.keyboard" to "yes", "hw.gpu.enabled" to "yes",
             "hw.audioInput" to "no", "hw.audioOutput" to "no", "hw.camera.back" to "none",
             "hw.camera.front" to "none", "disk.dataPartition.size" to "6G", "fastboot.forceColdBoot" to "no",
-        ),
+        ) + hardware,
     )
 }

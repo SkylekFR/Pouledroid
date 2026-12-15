@@ -109,6 +109,7 @@ class DoctorCommand : CliktCommand(name = "doctor") {
             config.token.isNotEmpty() || config.host in LOCAL_HOSTS,
             "auth token set (or localhost only)", "no token while listening on a network interface",
         )
+        println("  info profile ${config.profile} (AVD ${config.avdName})")
         println("  info capacity ${config.capacity()} emulators x ${config.memoryMb} MB guest RAM (${Platform.totalRamMb()} MB total RAM)")
         println("  info journeys in ${config.journeysPath}")
         val ksm = Path("/sys/kernel/mm/ksm/run")

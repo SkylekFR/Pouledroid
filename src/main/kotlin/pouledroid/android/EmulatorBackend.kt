@@ -49,6 +49,7 @@ class EmulatorBackend(private val config: Config) : Backend {
         if (config.headless) add("-no-window")
         if (readOnly) addAll(listOf("-read-only", "-no-snapshot-save"))
         if (snapshot != null) addAll(listOf("-snapshot", snapshot))
+        addAll(config.emulatorProfile.emulatorArgs)
         addAll(config.extraArgs)
     }
 
@@ -157,6 +158,11 @@ class EmulatorBackend(private val config: Config) : Backend {
             adb.shell("settings put secure show_ime_with_hard_keyboard 1", timeoutSeconds = 30.0)
             delay(10_000) // let first-boot work settle before freezing it
             adb.shell(POST_BOOT_SHELL, timeoutSeconds = 30.0)
+            if (config.emulatorProfile.slim) {
+                val disabled = slimDevice(adb)
+                log.info("light profile: disabled ${disabled.size} background apps: ${disabled.joinToString(" ")}")
+                delay(5_000) // let the disabled apps' processes exit
+            }
             val result = adb.emu("avd", "snapshot", "save", config.snapshot, timeoutSeconds = 300.0)
             if (result.exitCode != 0 || "KO" in result.text) throw DeviceException("snapshot save failed: ${result.text.trim()}")
             log.info("saved snapshot ${config.snapshot}")
