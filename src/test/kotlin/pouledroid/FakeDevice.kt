@@ -93,7 +93,7 @@ class FakeDevice(override val serial: String = "emulator-5554") : Adb {
                 ok
             }
             command.startsWith("input text ") -> {
-                val text = shellUnquote(command.removePrefix("input text ")).replace("%s", " ").replace("\\%", "%")
+                val text = shellUnquote(command.removePrefix("input text ")).replace("%s", " ")
                 if (focused == "email") email += text
                 ok
             }
