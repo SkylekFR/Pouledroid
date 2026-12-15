@@ -58,10 +58,15 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 case "$ZIP" in
-  http://*|https://*) curl -fsSL -o "$TMP/pouledroid.zip" "$ZIP" || rm -f "$TMP/pouledroid.zip" ;;
+  http://*|https://*)
+    if ! curl -fsSL -o "$TMP/pouledroid.zip" "$ZIP"; then
+      [ -z "${POULEDROID_ZIP:-}" ] || die "failed to download the requested POULEDROID_ZIP"
+      rm -f "$TMP/pouledroid.zip"
+    fi ;;
   *) cp "$ZIP" "$TMP/pouledroid.zip" ;;
 esac
 if [ ! -s "$TMP/pouledroid.zip" ]; then
+  [ -z "${POULEDROID_ZIP:-}" ] || die "the requested POULEDROID_ZIP is empty"
   say "No release to download yet: building from source (a few minutes)"
   curl -fsSL -o "$TMP/source.zip" "$SOURCE"
   unzip -q "$TMP/source.zip" -d "$TMP/source"

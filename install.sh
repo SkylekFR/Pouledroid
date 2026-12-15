@@ -61,6 +61,10 @@ die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die "run as root (sudo)"
 [[ "$(uname -s)" == Linux ]] || die "Linux only"
 
+if [[ $SERVICE == 1 ]] && { systemctl is-active --quiet emupool.service || systemctl is-enabled --quiet emupool.service; }; then
+  die "legacy emupool.service is active or enabled; migrate its configuration, then run: systemctl disable --now emupool.service"
+fi
+
 case "$(uname -m)" in
   x86_64) ABI=x86_64;;
   aarch64|arm64) ABI=arm64-v8a; warn "ARM64 host: the Linux ARM64 emulator is less mature than x86_64; x86_64 + KVM is recommended.";;
@@ -176,6 +180,7 @@ elif [[ -z ${POULEDROID_ZIP:-} && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/build.grad
   (cd "$SCRIPT_DIR" && ./gradlew --quiet --no-daemon distZip)
   cp "$SCRIPT_DIR/build/distributions/pouledroid.zip" "$WORK/pouledroid.zip"
 elif ! curl -fsSL -o "$WORK/pouledroid.zip" "$ZIP"; then
+  [[ -z ${POULEDROID_ZIP:-} ]] || die "failed to download the requested POULEDROID_ZIP"
   # No release yet: build the latest code.
   git clone -q --depth 1 "$REPO" "$WORK/src"
   (cd "$WORK/src" && ./gradlew --quiet --no-daemon distZip)

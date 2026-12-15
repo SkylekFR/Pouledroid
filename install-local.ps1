@@ -56,10 +56,13 @@ New-Item -ItemType Directory $tmp | Out-Null
 try {
     $package = Join-Path $tmp "pouledroid.zip"
     # A local zip must exist: a missing file is an error, never a reason to build other code.
-    # Only a release that cannot be downloaded falls back to building from source.
+    # Only the default release that cannot be downloaded falls back to building from source.
     $downloaded = $true
     if ($zip -match '^https?://') {
-        try { Invoke-WebRequest $zip -OutFile $package -UseBasicParsing } catch { $downloaded = $false }
+        try { Invoke-WebRequest $zip -OutFile $package -UseBasicParsing } catch {
+            if ($env:POULEDROID_ZIP) { throw }
+            $downloaded = $false
+        }
     } else {
         Copy-Item $zip $package
     }
