@@ -227,4 +227,6 @@ pip install -e '.[test]'
 pytest
 ```
 
-The tests need no Android SDK and no KVM. Unit tests use a fake backend; they cover leasing, queueing, expiry, the warm pool, idle shutdown, crash handling, port conflicts, local setup, and the MCP server over HTTP with auth. `tests/test_e2e_fake_sdk.py` replaces `emulator`, `adb` and `avdmanager` with small scripts. It then runs the real `pouledroid local` setup, the real server process and the real MCP tools from start to finish. CI runs everything on Linux, macOS and Windows.
+The code is layered: `domain` → `android` adapters → `pool` / `journeys` / `sessions` → `server` and `cli`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the layers, the SOLID mapping, and where to add a step type, a tool or a command. `tests/test_architecture.py` enforces the dependency rules.
+
+The tests need no Android SDK and no KVM. Unit tests use fakes for the device and the emulator backend. They cover leasing, queueing, expiry, the warm pool, crash handling, port conflicts, local setup, journeys (recording, replay, test plans) and the MCP server over HTTP with auth. `tests/test_e2e_fake_sdk.py` replaces `emulator`, `adb` and `avdmanager` with small scripts, then runs the real `pouledroid local` setup, server process and MCP tools from start to finish. CI runs everything on Linux, macOS and Windows.

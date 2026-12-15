@@ -6,27 +6,24 @@ from pathlib import Path
 
 import pytest
 
-from pouledroid import local, platforms
+from pouledroid import platforms
+from pouledroid.android import sdk as sdkmod
 from pouledroid.config import load_config
+from pouledroid.domain.errors import SetupError
+from pouledroid.setup import local
 
 
-@pytest.fixture
-def fake_sdk(tmp_path, monkeypatch):
-    """An SDK with adb, emulator and a system image, but no AVD yet."""
-    sdk = tmp_path / "sdk"
-    for rel in ("platform-tools/adb", "emulator/emulator"):
-        p = Path(platforms.exe(sdk / rel))
-        p.parent.mkdir(parents=True)
-        p.write_text("")
-    (sdk / "system-images" / "android-34" / "google_apis" / platforms.system_image_abi()).mkdir(parents=True)
-    monkeypatch.setenv("POULEDROID_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(platforms, "find_java_home", lambda: str(tmp_path / "jdk"))
-    monkeypatch.setattr(local, "ensure_cmdline_tools", lambda sdk: None)
+class Harness:
+    """Stands in for sdkmanager/avdmanager, the download, Java and the snapshot boot."""
 
-    calls = []
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.calls: list[list[str]] = []
+        self.downloads: list[str] = []
+        self.java: str | None = str(tmp_path / "jdk")
 
-    def fake_run(argv, env, stdin="", what=""):
-        calls.append([str(a) for a in argv])
+    def run(self, argv, env, stdin="", what=""):
+        self.calls.append([str(a) for a in argv])
         if "avdmanager" in str(argv[0]):
             avd_home = Path(env["ANDROID_AVD_HOME"])
             (avd_home / "pouledroid-base.avd").mkdir(parents=True)
@@ -34,50 +31,68 @@ def fake_sdk(tmp_path, monkeypatch):
             (avd_home / "pouledroid-base.avd" / "config.ini").write_text("hw.ramSize=1536\nhw.keyboard=no\n")
         return ""
 
-    monkeypatch.setattr(local, "_run", fake_run)
+    def fetch(self, url, dest):
+        self.downloads.append(url)
+        with zipfile.ZipFile(dest, "w") as z:
+            for tool in ("sdkmanager", "avdmanager"):
+                z.writestr(f"cmdline-tools/bin/{tool}", "")
 
-    async def fake_prepare(self):
-        self.cfg.snapshot_dir.mkdir(parents=True)
+    async def prepare(self, cfg):
+        cfg.snapshot_dir.mkdir(parents=True)
 
-    from pouledroid import backend
-    monkeypatch.setattr(backend.EmulatorBackend, "prepare_snapshot", fake_prepare)
-    return sdk, calls
+    def setup(self, opts):
+        return local.setup(opts, run=self.run, fetch=self.fetch, find_java=lambda: self.java,
+                           prepare_snapshot=self.prepare)
+
+
+@pytest.fixture
+def fake_sdk(tmp_path, monkeypatch):
+    """An SDK with adb, emulator and a system image, but no AVD and no cmdline-tools yet."""
+    sdk = tmp_path / "sdk"
+    for rel in ("platform-tools/adb", "emulator/emulator"):
+        p = Path(platforms.exe(sdk / rel))
+        p.parent.mkdir(parents=True)
+        p.write_text("")
+    (sdk / "system-images" / "android-34" / "google_apis" / platforms.system_image_abi()).mkdir(parents=True)
+    monkeypatch.setenv("POULEDROID_HOME", str(tmp_path / "home"))
+    return sdk, Harness(tmp_path)
 
 
 def test_first_run_sets_everything_up(fake_sdk):
-    sdk, calls = fake_sdk
-    cfg = local.setup(local.LocalOptions(sdk=str(sdk), memory_mb=3072, max_emulators="3"))
+    sdk, h = fake_sdk
+    cfg = h.setup(local.LocalOptions(sdk=str(sdk), memory_mb=3072, max_emulators="3"))
     assert cfg.host == "127.0.0.1" and cfg.token == ""
     assert Path(cfg.sdk_root) == sdk  # Windows paths survive the TOML round trip
     assert cfg.capacity() == 3 and cfg.memory_mb == 3072
-    assert [c for c in calls if "avdmanager" in c[0]]  # AVD created
-    assert not [c for c in calls if "sdkmanager" in c[0]]  # everything already installed
+    assert [c for c in h.calls if "avdmanager" in c[0]]  # AVD created
+    assert not [c for c in h.calls if "sdkmanager" in c[0]]  # packages already installed
+    assert len(h.downloads) == 1 and "commandlinetools-" in h.downloads[0]  # for avdmanager
     ini = (Path(cfg.avd_home) / "pouledroid-base.avd" / "config.ini").read_text()
     assert "hw.ramSize=3072" in ini and "hw.keyboard=yes" in ini and ini.count("hw.keyboard") == 1
     assert cfg.snapshot_dir.exists()
 
 
 def test_second_run_reuses_config(fake_sdk):
-    sdk, calls = fake_sdk
-    local.setup(local.LocalOptions(sdk=str(sdk)))
-    n = len(calls)
-    cfg = local.setup(local.LocalOptions(sdk="/somewhere/else", api=99))
-    assert len(calls) == n  # nothing reinstalled, existing AVD kept
+    sdk, h = fake_sdk
+    h.setup(local.LocalOptions(sdk=str(sdk)))
+    n = len(h.calls)
+    cfg = h.setup(local.LocalOptions(sdk="/somewhere/else", api=99))
+    assert len(h.calls) == n  # nothing reinstalled, existing AVD kept
     assert Path(cfg.sdk_root) == sdk
 
 
 def test_missing_image_is_installed(fake_sdk):
-    sdk, calls = fake_sdk
-    local.setup(local.LocalOptions(sdk=str(sdk), api=35))
-    installs = [c for c in calls if "sdkmanager" in c[0] and "--install" in c]
+    sdk, h = fake_sdk
+    h.setup(local.LocalOptions(sdk=str(sdk), api=35))
+    installs = [c for c in h.calls if "sdkmanager" in c[0] and "--install" in c]
     assert installs and any(a.startswith("system-images;android-35;google_apis;") for a in installs[0])
 
 
-def test_no_java_gives_a_clear_error(fake_sdk, monkeypatch):
-    sdk, _ = fake_sdk
-    monkeypatch.setattr(platforms, "find_java_home", lambda: None)
-    with pytest.raises(local.SetupError, match="Java"):
-        local.setup(local.LocalOptions(sdk=str(sdk)))
+def test_no_java_gives_a_clear_error(fake_sdk):
+    sdk, h = fake_sdk
+    h.java = None
+    with pytest.raises(SetupError, match="Java"):
+        h.setup(local.LocalOptions(sdk=str(sdk)))
 
 
 @pytest.mark.skipif(platforms.IS_WINDOWS, reason="no Unix permissions on Windows")
@@ -87,7 +102,7 @@ def test_zip_extraction_keeps_exec_bit(tmp_path):
         info = zipfile.ZipInfo("cmdline-tools/bin/sdkmanager")
         info.external_attr = (0o755 | stat.S_IFREG) << 16
         z.writestr(info, "#!/bin/sh\n")
-    local._extract_zip(zf, tmp_path / "out")
+    sdkmod.extract_zip(zf, tmp_path / "out")
     assert os.access(tmp_path / "out" / "cmdline-tools" / "bin" / "sdkmanager", os.X_OK)
 
 

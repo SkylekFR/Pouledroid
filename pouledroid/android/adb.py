@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
+from ..domain.errors import DeviceError
 
-class AdbError(RuntimeError):
-    pass
+AdbError = DeviceError  # historical name
 
 
 @dataclass
@@ -20,27 +20,30 @@ class Result:
     def text(self) -> str:
         return self.out.decode("utf-8", "replace")
 
+    @property
+    def err_text(self) -> str:
+        return self.err.decode("utf-8", "replace")
+
     def check(self, what: str = "adb") -> "Result":
         if self.rc != 0:
             msg = (self.err or self.out).decode("utf-8", "replace").strip()
-            raise AdbError(f"{what} failed (rc={self.rc}): {msg[-2000:]}")
+            raise DeviceError(f"{what} failed (rc={self.rc}): {msg[-2000:]}")
         return self
 
 
 async def run(argv: list[str], timeout: float = 60, env: dict | None = None) -> Result:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        stdin=asyncio.subprocess.DEVNULL,
-        env=env,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL, env=env)
+    except OSError as e:
+        raise DeviceError(f"cannot run {argv[0]}: {e}") from e
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        raise AdbError(f"timed out after {timeout:.0f}s: {' '.join(argv[:6])}")
+        raise DeviceError(f"timed out after {timeout:.0f}s: {' '.join(argv[:6])}") from None
     return Result(proc.returncode or 0, out, err)
 
 

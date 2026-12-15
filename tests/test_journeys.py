@@ -4,11 +4,16 @@ import json
 import pytest
 from mcp import Client
 
-from pouledroid import device, journeys
+from pouledroid import journeys
+from pouledroid.android.adb_device import AdbDevice
 from pouledroid.config import Config
-from pouledroid.journeys import Journey, JourneyError, JourneyStore, Runner
+from pouledroid.domain.errors import JourneyError
+from pouledroid.domain.ui import Selector, parse_ui_xml, selector_for_point
+from pouledroid.journeys import Journey, JourneyRunner, StepContext, StepExecutor
+from pouledroid.journeys import YamlJourneyStore as JourneyStore
+from pouledroid.journeys import actions
 from pouledroid.pool import Pool
-from pouledroid.server import build_mcp
+from pouledroid.server import build_mcp, create_context
 
 from .fake_device import APP, FakeDevice
 from .fakes import FakeBackend
@@ -30,9 +35,13 @@ steps:
 
 @pytest.fixture(autouse=True)
 def fast_polling(monkeypatch):
-    monkeypatch.setattr(Runner, "poll_interval", 0.01)
-    real_sleep = journeys.asyncio.sleep
-    monkeypatch.setattr(journeys.asyncio, "sleep", lambda s: real_sleep(min(s, 0.01)))
+    real_sleep = actions.asyncio.sleep
+    monkeypatch.setattr(actions.asyncio, "sleep", lambda s: real_sleep(min(s, 0.01)))
+
+
+def Runner(fake_adb):
+    """A journey runner on a fake device, through the real AdbDevice and executor."""
+    return JourneyRunner(StepExecutor(StepContext(AdbDevice(fake_adb), poll_interval=0.01)))
 
 
 # ------------------------------------------------------------------ format
@@ -118,10 +127,10 @@ async def test_unknown_app_fails_cleanly():
 
 
 def test_selector_for_point_prefers_ids():
-    nodes = device.parse_ui_xml(_login_xml())
-    assert journeys.selector_for_point(nodes, 540, 1075) == {"id": "login", "exact": True}
-    assert journeys.selector_for_point(nodes, 540, 350) == {"text": "Welcome back", "exact": True}
-    assert journeys.selector_for_point(nodes, 5, 5) is None
+    nodes = parse_ui_xml(_login_xml())
+    assert selector_for_point(nodes, 540, 1075) == Selector(id="login", exact=True)
+    assert selector_for_point(nodes, 540, 350) == Selector(text="Welcome back", exact=True)
+    assert selector_for_point(nodes, 5, 5) is None
 
 
 def _login_xml():
@@ -148,7 +157,7 @@ async def mcp_client(tmp_path, monkeypatch):
         inst.meta.pop("device", None)
     monkeypatch.setattr(backend, "reset", reset)
     pool = Pool(cfg, backend, reaper_interval=3600)
-    async with Client(build_mcp(cfg, pool)) as c:
+    async with Client(build_mcp(create_context(cfg, backend, pool))) as c:
         yield c, backend, tmp_path
     await pool.close()
 
@@ -220,7 +229,7 @@ async def test_cli_run_for_ci(tmp_path, monkeypatch, capsys):
     import uvicorn
 
     from pouledroid.cli import main
-    from pouledroid.server import build_app
+    from pouledroid.server import build_app, create_context
 
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -237,7 +246,7 @@ async def test_cli_run_for_ci(tmp_path, monkeypatch, capsys):
         inst.meta.pop("device", None)
     monkeypatch.setattr(backend, "reset", reset)
     pool = Pool(cfg, backend, reaper_interval=3600)
-    srv = uvicorn.Server(uvicorn.Config(build_app(cfg, pool, manage_pool=False), host="127.0.0.1",
+    srv = uvicorn.Server(uvicorn.Config(build_app(create_context(cfg, backend, pool), manage_pool=False), host="127.0.0.1",
                                         port=port, log_level="warning"))
     task = asyncio.create_task(srv.serve())
     while not srv.started:
@@ -271,3 +280,46 @@ def test_example_journeys_are_valid():
 
     for p in (Path(__file__).parent.parent / "examples" / "journeys").glob("*.yaml"):
         Journey.from_yaml(p.read_text(encoding="utf-8"), name=p.stem)
+
+
+async def test_actions_are_pluggable():
+    """Open/closed: a new step type is one class; validation and replay pick it up."""
+    from pouledroid.journeys.actions import ACTIONS, Action, action
+
+    seen = []
+
+    @action
+    class Beep(Action):
+        name = "beep"
+        help = "test-only action"
+
+        def validate(self, arg, where):
+            if not isinstance(arg, int):
+                raise JourneyError(f"{where}: beep takes a number")
+
+        async def run(self, ctx, arg, timeout):
+            seen.append((arg, ctx.device.serial))
+
+    try:
+        with pytest.raises(JourneyError, match="beep takes a number"):
+            Journey.from_yaml("name: x\nsteps:\n  - beep: loud")
+        res = await Runner(FakeDevice()).run(Journey.from_yaml("name: x\nsteps:\n  - beep: 3"))
+        assert res.ok and seen == [(3, "emulator-5554")]
+    finally:
+        ACTIONS.pop("beep")
+
+
+async def test_sessions_are_forgotten_when_leases_expire(tmp_path):
+    from pouledroid.domain.errors import LeaseError
+
+    cfg = Config(max_emulators=1, min_warm=0, lease_ttl_s=0, state_dir=str(tmp_path))
+    backend = FakeBackend(adb_factory=FakeDevice)
+    pool = Pool(cfg, backend, reaper_interval=3600)
+    ctx = create_context(cfg, backend, pool)
+    s = await ctx.sessions.open("a", 1)
+    s.start_recording("rec")
+    await pool.reap_once()  # the lease expires
+    assert s.lease_id not in ctx.sessions._sessions
+    with pytest.raises(LeaseError):
+        ctx.sessions.get(s.lease_id)
+    await pool.close()

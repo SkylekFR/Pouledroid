@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 
-from pouledroid.adb import Result
-from pouledroid.backend import Instance
+from pouledroid.android.adb import Result
+from pouledroid.android.adb_device import AdbDevice
+from pouledroid.pool.backend import Instance
 
 
 class FakeAdb:
@@ -73,7 +74,10 @@ class FakeBackend:
         if self.adb_factory:
             # one fake device per emulator instance, so its screen state persists
             return inst.meta.setdefault("device", self.adb_factory(inst))
-        return FakeAdb(inst)
+        return inst.meta.setdefault("adb", FakeAdb(inst))
+
+    def device(self, inst):
+        return AdbDevice(self.adb(inst))
 
 
 UI_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>

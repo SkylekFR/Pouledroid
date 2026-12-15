@@ -3,7 +3,7 @@
 import io
 import re
 
-from pouledroid.adb import Result
+from pouledroid.android.adb import Result
 
 APP = "com.example.app"
 

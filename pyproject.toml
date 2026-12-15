@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pouledroid"
-version = "0.1.0"
+version = "0.2.0"
 description = "Share a pool of Android emulators between many AI agents through one MCP server."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,8 +23,8 @@ test = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27"]
 [project.scripts]
 pouledroid = "pouledroid.cli:main"
 
-[tool.setuptools]
-packages = ["pouledroid"]
+[tool.setuptools.packages.find]
+include = ["pouledroid*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

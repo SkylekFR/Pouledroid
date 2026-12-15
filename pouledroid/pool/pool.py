@@ -17,23 +17,13 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
+from ..config import ADB_AUTODISCOVER_MAX, Config
+from ..domain.errors import LeaseError, PoolBusy, PoolError
 from .backend import Backend, Instance
-from .config import ADB_AUTODISCOVER_MAX, Config
 
 log = logging.getLogger("pouledroid.pool")
-
-
-class PoolError(RuntimeError):
-    pass
-
-
-class PoolBusy(PoolError):
-    pass
-
-
-class LeaseError(PoolError):
-    pass
 
 
 class State(str, enum.Enum):
@@ -50,9 +40,6 @@ class Lease:
     label: str
     created: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.monotonic)
-    # Scale of the last screenshot sent (image px / device px), used to map
-    # screenshot coordinates back to the device.
-    screenshot_scale: float = 1.0
 
 
 @dataclass
@@ -81,6 +68,15 @@ class Pool:
         self._tasks: set[asyncio.Task] = set()
         self._reaper: asyncio.Task | None = None
         self._closed = False
+        self._release_listeners: list[Callable[[str], None]] = []
+
+    def on_release(self, listener: Callable[[str], None]) -> None:
+        """Be told the id of every lease that ends: released, expired or crashed."""
+        self._release_listeners.append(listener)
+
+    def _ended(self, lease_id: str) -> None:
+        for fn in self._release_listeners:
+            fn(lease_id)
 
     # ------------------------------------------------------------------ util
     def _ports(self) -> list[int]:
@@ -179,6 +175,7 @@ class Pool:
             self._leases.pop(lease_id, None)
             if slot is not None:
                 self._slots.pop(lease.port, None)
+            self._ended(lease_id)
             raise LeaseError("the emulator behind this lease crashed; call acquire_device again.")
         lease.last_seen = time.monotonic()
         return lease, slot.inst
@@ -189,6 +186,7 @@ class Pool:
             lease = self._leases.pop(lease_id, None)
             if lease is None:
                 raise LeaseError(f"unknown or expired lease {lease_id!r}")
+            self._ended(lease_id)
             slot = self._slots.get(lease.port)
             if slot is None:
                 return
@@ -217,8 +215,8 @@ class Pool:
         async with self._cond:
             if self._slots.get(slot.port) is slot:
                 del self._slots[slot.port]
-            if slot.lease:
-                self._leases.pop(slot.lease.id, None)
+            if slot.lease and self._leases.pop(slot.lease.id, None):
+                self._ended(slot.lease.id)
             self._cond.notify_all()
         if slot.inst:
             try:

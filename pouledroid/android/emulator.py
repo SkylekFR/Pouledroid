@@ -14,13 +14,16 @@ import logging
 import os
 import signal
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
 
-from . import platforms
-from .adb import Adb, AdbError, run
-from .config import ADB_AUTODISCOVER_MAX, Config
+from .. import platforms
+from ..config import ADB_AUTODISCOVER_MAX, Config
+from ..domain.errors import DeviceError
+from ..pool.backend import Instance
+from .adb import Adb, run
+from .adb_device import AdbDevice
+
+AdbError = DeviceError
 
 log = logging.getLogger("pouledroid.backend")
 
@@ -36,25 +39,9 @@ POST_BOOT_SHELL = (
 )
 
 
-@dataclass
-class Instance:
-    port: int
-    serial: str
-    proc: asyncio.subprocess.Process | None = None
-    started_at: float = field(default_factory=time.time)
-    meta: dict = field(default_factory=dict)
-
-
-class Backend(Protocol):
-    async def boot(self, port: int) -> Instance: ...
-    async def reset(self, inst: Instance) -> None: ...
-    async def stop(self, inst: Instance) -> None: ...
-    def alive(self, inst: Instance) -> bool: ...
-    def adb(self, inst: Instance) -> Adb: ...
-    def port_free(self, port: int) -> bool: ...
-
-
 class EmulatorBackend:
+    """pool.Backend implemented with the Android emulator: N read-only instances of one AVD."""
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.env = cfg.env()
@@ -62,6 +49,9 @@ class EmulatorBackend:
 
     def adb(self, inst: Instance) -> Adb:
         return Adb(self.cfg.adb_bin, inst.serial, self.env)
+
+    def device(self, inst: Instance) -> AdbDevice:
+        return AdbDevice(self.adb(inst))
 
     def command(self, port: int, *, read_only: bool = True, snapshot: str | None = None) -> list[str]:
         c = self.cfg

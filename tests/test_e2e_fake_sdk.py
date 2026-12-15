@@ -115,7 +115,7 @@ def env(tmp_path):
 
 
 def cli(e, *args, timeout=120):
-    return subprocess.run([sys.executable, "-m", "pouledroid.cli", *args], env=e,
+    return subprocess.run([sys.executable, "-m", "pouledroid", *args], env=e,
                           capture_output=True, text=True, timeout=timeout)
 
 
@@ -140,7 +140,7 @@ async def test_local_setup_then_serve_and_drive_over_mcp(env):
     squatter.bind(("127.0.0.1", 5554))
     squatter.listen()
 
-    proc = subprocess.Popen([sys.executable, "-m", "pouledroid.cli", "serve"], env=e,
+    proc = subprocess.Popen([sys.executable, "-m", "pouledroid", "serve"], env=e,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     base = f"http://127.0.0.1:{port}"
     try:
