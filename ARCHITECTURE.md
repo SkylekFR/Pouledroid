@@ -49,6 +49,12 @@ As a result:
 
 Everything is coroutines. Each MCP call runs in its own coroutine, so agents never block each other. The pool guards its state with a `Mutex`; agents waiting for a free device suspend on a `StateFlow` that changes whenever a slot frees up, with no polling. Blocking work (running `adb` or the emulator, file I/O) runs on `Dispatchers.IO`. A test plan runs its journeys in parallel, limited by a `Semaphore` set to the pool's capacity.
 
+## Emulator lifecycle
+
+Every pool emulator runs the same AVD with `-read-only`, booted from the shared `pouledroid-clean` snapshot. A read-only emulator refuses to load a snapshot through its console, so `EmulatorBackend.reset` stops the emulator and starts a new process on the same port from that snapshot; `Backend.reset` therefore returns the instance to use from now on, and the pool swaps it into the slot (and into the lease, for a reset before use). A slot being reset is `RESETTING`, which keeps the reaper from taking the restarting emulator for a crashed one.
+
+An emulator is ready when Android has booted and, with `network_check`, its network works (a route plus a name lookup, see `waitForNetwork`). One whose network stays down for `network_timeout_s` is stopped and started again. Ports come from `emulatorPorts`, from 5584 downwards.
+
 ## SOLID, concretely
 
 | Principle | Where |

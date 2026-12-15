@@ -63,6 +63,8 @@ case "${'$'}1" in
       "getprop sys.boot_completed") echo 1 ;;
       "wm size") echo "Physical size: 1080x2400" ;;
       "getprop ro.build.version.sdk") echo 34 ;;
+      "ip route get 8.8.8.8") echo "8.8.8.8 via 10.0.2.2 dev wlan0 src 10.0.2.16" ;;
+      "ping -c 1 -W 2 "*) echo "PING ${'$'}{2##* } (142.250.75.227) 56(84) bytes of data." ;;
       "uiautomator dump"*) printf '%s' "${'$'}FAKE_UI" ;;
     esac ;;
   install) echo Success ;;
@@ -141,7 +143,7 @@ class EndToEndTest {
         assertContains(doctor, "hardware acceleration usable")
         assertEquals(0, doctorCode, doctor)
 
-        // A foreign emulator (Android Studio's, for instance) already holds 5554: pouledroid must skip it.
+        // A foreign emulator (Android Studio's, for instance) already holds 5554: pouledroid must stay away from it.
         val squatter = try {
             ServerSocket(5554, 1, InetAddress.getByName("127.0.0.1"))
         } catch (e: java.io.IOException) {
@@ -189,15 +191,19 @@ class EndToEndTest {
 
             val deviceLog = state / "${serial.removePrefix("emulator-")}.log"
             assertContains(deviceLog.readText(), "shell input text a%sb")
+            // A reset stops the read-only emulator and starts it again from the clean snapshot.
+            val pidFile = state / "${serial.removePrefix("emulator-")}.pid"
             var reset = false
             for (i in 0 until 50) {
-                if ("avd snapshot load pouledroid-clean" in deviceLog.readText()) {
+                val log = deviceLog.readText()
+                if ("emu kill" in log && pidFile.exists() && log.substringAfter("emu kill").contains("ping -c 1")) {
                     reset = true
                     break
                 }
                 delay(100)
             }
-            assertTrue(reset, "the device was not reset after release")
+            assertTrue(reset, "the device was not reset after release:\n${deviceLog.readText()}")
+            assertTrue("snapshot load" !in deviceLog.readText(), "a read-only emulator cannot load a snapshot")
 
             val (_, status) = cli("status")
             assertContains(status, "capacity 2")
