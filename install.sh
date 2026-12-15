@@ -62,9 +62,9 @@ SVC_USER=pouledroid
 # A rerun without --profile keeps the profile already configured.
 PROFILE_GIVEN=$PROFILE; MEMORY_GIVEN=$MEMORY
 # The value of a top-level key of the config: a TOML basic or literal string, or a bare
-# number ("light", 'light', 1536), with any indentation and a trailing comment.
+# value taken whole ("light", 'light', 1536, 2_048), with any indentation and a trailing comment.
 conf_value() {
-  sed -En "/^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=[[:space:]]*(\"([^\"]*)\"|'([^']*)'|([0-9]+)).*/{s//\2\3\4/p;q}" "$CONF"
+  sed -En "/^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=[[:space:]]*(\"([^\"]*)\"|'([^']*)'|([^[:space:]#\"']+)).*/{s//\2\3\4/p;q}" "$CONF"
 }
 # Whether the config declares that key at all, whatever its value.
 conf_has() { grep -Eq "^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=" "$CONF"; }
@@ -74,12 +74,19 @@ if [[ -z $PROFILE && -f $CONF ]] && conf_has profile; then
   [[ -n $PROFILE ]] || { echo "cannot read the profile of $CONF: give --profile standard or --profile light" >&2; exit 2; }
 fi
 # ...and the RAM already configured, unless --profile or --memory says otherwise.
-[[ -z $PROFILE_GIVEN && -z $MEMORY && -f $CONF ]] && MEMORY=$(conf_value memory_mb)
+if [[ -z $PROFILE_GIVEN && -z $MEMORY && -f $CONF ]] && conf_has memory_mb; then
+  MEMORY=$(conf_value memory_mb)
+  MEMORY=${MEMORY//_/}   # TOML allows 2_048
+  # Never guess: a wrong value would change hw.ramSize and delete the clean snapshot.
+  [[ $MEMORY =~ ^[1-9][0-9]*$ ]] || { echo "cannot read memory_mb of $CONF: give --memory MB" >&2; exit 2; }
+fi
+[[ -z $MEMORY || $MEMORY =~ ^[1-9][0-9]*$ ]] || { echo "--memory must be a number of MB, got '$MEMORY'" >&2; exit 2; }
 PROFILE=${PROFILE:-standard}
 LCD=""
 case "$PROFILE" in
-  standard) AVD_NAME=pouledroid-base;  MEMORY=${MEMORY:-2048}; DATA=6G;;
-  light)    AVD_NAME=pouledroid-light; MEMORY=${MEMORY:-1536}; DATA=4G; LCD="720 1280 320";;
+  # SHOT: longest side of screenshots sent to agents (1080x2400 -> 576x1280, 720x1280 -> 540x960).
+  standard) AVD_NAME=pouledroid-base;  MEMORY=${MEMORY:-2048}; DATA=6G; SHOT=1280;;
+  light)    AVD_NAME=pouledroid-light; MEMORY=${MEMORY:-1536}; DATA=4G; SHOT=960; LCD="720 1280 320";;
   *) echo "unknown profile: $PROFILE (use standard or light)" >&2; exit 2;;
 esac
 VARIANT=${VARIANT:-google_apis}
@@ -286,12 +293,14 @@ reset_on_release = true     # reload the clean snapshot between agents
 gpu = "swiftshader_indirect"
 headless = true
 allow_shell = true
-screenshot_max_side = 1280
+screenshot_max_side = $SHOT
 EOF
 else
   # Keep the token and any edits; follow a new --profile or --memory.
   setconf() { if conf_has "$1"; then sed -Ei "s|^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=.*|$1 = $2|" "$CONF"; else echo "$1 = $2" >> "$CONF"; fi; }
-  if [[ -n $PROFILE_GIVEN ]]; then setconf profile "\"$PROFILE\""; setconf avd_name "\"$AVD_NAME\""; fi
+  if [[ -n $PROFILE_GIVEN ]]; then
+    setconf profile "\"$PROFILE\""; setconf avd_name "\"$AVD_NAME\""; setconf screenshot_max_side "$SHOT"
+  fi
   if [[ -n $PROFILE_GIVEN || -n $MEMORY_GIVEN ]]; then setconf memory_mb "$MEMORY"; fi
 fi
 chown -R "$SVC_USER:$SVC_USER" "$STATE" "$SDK"

@@ -66,6 +66,7 @@ data class Config(
 
     // Tools
     val allowShell: Boolean = true,
+    /** Longest side of screenshots sent to agents. Without the key: the profile's default (light: 960). */
     val screenshotMaxSide: Int = 1280,
 ) {
     val emulatorProfile: EmulatorProfile get() = EmulatorProfile.of(profile)
@@ -141,13 +142,14 @@ data class Config(
         fun fromValues(values: Map<String, Any>): Config {
             val d = Config()
             val v = Values(values)
+            val profile = v.string("profile", d.profile)
             return Config(
                 host = v.string("host", d.host),
                 port = v.int("port", d.port),
                 token = v.string("token", d.token),
                 sdkRoot = v.path("sdk_root", d.sdkRoot),
                 avdHome = v.path("avd_home", d.avdHome),
-                profile = v.string("profile", d.profile),
+                profile = profile,
                 avdName = v.string("avd_name", d.avdName),
                 snapshot = v.string("snapshot", d.snapshot),
                 stateDir = v.path("state_dir", d.stateDir),
@@ -169,7 +171,10 @@ data class Config(
                 extraArgs = v.list("extra_args", d.extraArgs),
                 journeysDir = v.string("journeys_dir", d.journeysDir),
                 allowShell = v.bool("allow_shell", d.allowShell),
-                screenshotMaxSide = v.int("screenshot_max_side", d.screenshotMaxSide),
+                screenshotMaxSide = v.int(
+                    "screenshot_max_side",
+                    EmulatorProfile.find(profile)?.screenshotMaxSide ?: d.screenshotMaxSide,
+                ),
             )
         }
     }

@@ -39,6 +39,8 @@ class SetupHarness(val tmp: Path) {
     val failing = mutableSetOf<String>()
     val downloads = mutableListOf<String>()
     val home = tmp / "home"
+    /** What the in-use check answers: a reason means the pool looks like it is serving. */
+    var inUse: (Config) -> String? = { null }
 
     /** An SDK with adb, the emulator and a system image, but no AVD and no command-line tools yet. */
     val sdk: Path = (tmp / "sdk").also { sdk ->
@@ -78,6 +80,7 @@ class SetupHarness(val tmp: Path) {
     suspend fun setup(options: LocalOptions) = localSetup(
         options, home = home, runner = runner, downloader = downloader, javaHome = tmp / "jdk",
         prepareSnapshot = { it.snapshotDir.createDirectories() },
+        inUse = { inUse(it) },
     )
 }
 
@@ -196,6 +199,57 @@ class LocalSetupTest {
         assertTrue(!marker.exists(), "new RAM: the old snapshot is gone")
         assertTrue(config.snapshotDir.exists(), "and a new one was made")
         assertContains((config.avdHome / "pouledroid-base.avd" / "config.ini").readText(), "hw.ramSize=3072")
+    }
+
+    @Test
+    fun `a pool that is serving is not reconfigured`() = runTest {
+        val first = harness.setup(LocalOptions(sdk = harness.sdk))
+        val marker = (first.snapshotDir / "snapshot.pb").also { it.writeText("clean") }
+        val configText = (harness.home / "config.toml").readText()
+        harness.inUse = { "port ${it.port} is in use" }
+
+        val error = assertFailsWith<SetupException> {
+            harness.setup(LocalOptions(sdk = harness.sdk, memoryMb = 3072, reconfigure = true))
+        }
+        assertContains(error.message!!, "port 8765 is in use")
+        assertContains(error.message!!, "Stop the pool")
+        assertEquals(configText, (harness.home / "config.toml").readText(), "config untouched")
+        assertTrue(marker.exists(), "the snapshot the pool resets from is kept")
+        assertContains((first.avdHome / "pouledroid-base.avd" / "config.ini").readText(), "hw.ramSize=2048")
+
+        // A RAM size edited by hand in the config is refused the same way.
+        (harness.home / "config.toml").writeText(configText.replace("memory_mb = 2048", "memory_mb = 3072"))
+        assertFailsWith<SetupException> { harness.setup(LocalOptions(sdk = harness.sdk)) }
+        assertTrue(marker.exists())
+
+        // A plain rerun that changes nothing still works while serving.
+        (harness.home / "config.toml").writeText(configText)
+        harness.setup(LocalOptions(sdk = harness.sdk))
+        assertTrue(marker.exists())
+    }
+
+    @Test
+    fun `the in-use check sees a listening port`() {
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use {
+            assertContains(pouledroid.setup.poolInUse(Config(port = it.localPort, avdName = "no-such-avd-${System.nanoTime()}"))!!, "port ${it.localPort}")
+        }
+        val freePort = ServerSocket(0).use { it.localPort }
+        assertEquals(null, pouledroid.setup.poolInUse(Config(port = freePort, avdName = "no-such-avd-${System.nanoTime()}")))
+    }
+
+    @Test
+    fun `light screenshots are smaller than standard ones by default`() {
+        val light = Config.fromValues(mapOf("profile" to "light"))
+        val standard = Config.fromValues(mapOf("profile" to "standard"))
+        assertEquals(960, light.screenshotMaxSide)
+        assertEquals(1280, standard.screenshotMaxSide)
+        assertEquals(1280, Config.fromValues(mapOf("profile" to "light", "screenshot_max_side" to 1280L)).screenshotMaxSide)
+        // Pixels sent for each screen, scaled as AdbDevice.screenshot does.
+        fun pixels(width: Int, height: Int, maxSide: Int): Double {
+            val scale = minOf(1.0, maxSide.toDouble() / maxOf(width, height))
+            return width * scale * height * scale
+        }
+        assertTrue(pixels(720, 1280, light.screenshotMaxSide) < pixels(1080, 2400, standard.screenshotMaxSide))
     }
 
     private fun systemImageName(api: Int, variant: String) = pouledroid.android.systemImage(api, variant)

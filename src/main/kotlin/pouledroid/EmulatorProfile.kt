@@ -19,6 +19,8 @@ enum class EmulatorProfile(
     val emulatorArgs: List<String>,
     /** Disable background apps and cap cached processes before the clean snapshot is saved. */
     val slim: Boolean,
+    /** Default longest side of the screenshots sent to agents (config `screenshot_max_side`). */
+    val screenshotMaxSide: Int,
 ) {
     STANDARD(
         id = "standard",
@@ -30,6 +32,7 @@ enum class EmulatorProfile(
         hardware = mapOf("disk.dataPartition.size" to "6G"),
         emulatorArgs = emptyList(),
         slim = false,
+        screenshotMaxSide = 1280, // 1080x2400 is sent as 576x1280
     ),
 
     /**
@@ -52,14 +55,18 @@ enum class EmulatorProfile(
         ),
         emulatorArgs = listOf("-lowram"),
         slim = true,
+        // 720x1280 is sent as 540x960: fewer pixels than a standard screenshot (576x1280).
+        screenshotMaxSide = 960,
     ),
     ;
 
     companion object {
         val ids get() = entries.map { it.id }
 
-        fun of(id: String): EmulatorProfile = entries.firstOrNull { it.id == id.lowercase() }
+        fun of(id: String): EmulatorProfile = find(id)
             ?: throw SetupException("unknown profile '$id': use ${ids.joinToString(" or ")}")
+
+        fun find(id: String): EmulatorProfile? = entries.firstOrNull { it.id == id.lowercase() }
 
         /**
          * The API levels to try for an image, newest first. Automated Test Device images (aosp_atd,

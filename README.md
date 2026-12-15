@@ -147,13 +147,13 @@ Choose at setup how heavy each emulator is: `pouledroid local --profile light`, 
 |---|---|---|
 | System image | Google APIs, API 34 | the same image |
 | Guest RAM | 2048 MB | 1536 MB, and a low-RAM device (`-lowram`) |
-| Screen | 1080x2400 | 720x1280: smaller screenshots and UI dumps, so fewer tokens per agent action |
+| Screen | 1080x2400, screenshots sent at 576x1280 | 720x1280, screenshots sent at 540x960: smaller screenshots and UI dumps, so fewer tokens per agent action |
 | Background apps | as shipped | assistant, media apps, ads measurement, telemetry, printing and screensavers disabled in the clean snapshot; fewer cached processes; no Google account, so nothing syncs |
-| Still works | everything | Play Services (Firebase, Google Sign-In, FCM), WebView, Chrome, camera, contacts, dialer, `adb shell` |
+| Still works | everything | Play Services (Firebase, Google Sign-In, FCM), WebView, Chrome, contacts, dialer, `adb shell` |
 
-The light profile fits more emulators on the same machine, and the stock emulator tools all keep working. It reports itself as a low-RAM device, so apps that check `ActivityManager.isLowRamDevice()` behave as they would on a low-end phone. Test on `standard` when that matters.
+The light profile fits more emulators on the same machine, and the stock emulator tools all keep working. It reports itself as a low-RAM device, so apps that check `ActivityManager.isLowRamDevice()` behave as they would on a low-end phone. Test on `standard` when that matters. Neither profile has a camera: the AVDs are created with `hw.camera.back` and `hw.camera.front` set to `none`, so apps that capture with Camera/Camera2 find no camera device.
 
-Each profile has its own AVD and snapshot: switch with `pouledroid local --profile light --reconfigure` (or rerun the server installer with the other `--profile`); the other profile stays on disk, ready to switch back.
+Each profile has its own AVD and snapshot: switch with `pouledroid local --profile light --reconfigure` (or rerun the server installer with the other `--profile`); the other profile stays on disk, ready to switch back. Stop the pool first: `pouledroid local` refuses to change the AVD or its snapshot while the pool is serving.
 
 For an even smaller guest, pass `--variant aosp_atd` (or `google_atd`): an [Automated Test Device](https://developer.android.com/studio/test/gradle-managed-devices) image, without preinstalled apps or a launcher. Setup picks the newest API level that exists for your processor.
 

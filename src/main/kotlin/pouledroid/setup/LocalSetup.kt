@@ -100,6 +100,19 @@ fun installFirstAvailable(sdk: AndroidSdk, images: List<String>): String {
 }
 
 /**
+ * Why the pool of [config] looks in use, or null: something listens on its server's port, or an
+ * emulator of its AVD is running. Changing the AVD or its clean snapshot under a running pool
+ * breaks its resets: it keeps loading the old snapshot, with the old RAM size.
+ */
+fun poolInUse(config: Config): String? {
+    if (Platform.portInUse(config.port)) return "port ${config.port} is in use, most likely by a running pool"
+    val emulator = ProcessHandle.allProcesses().anyMatch { process ->
+        process.info().arguments().map { args -> args.toList().zipWithNext().any { it == ("-avd" to config.avdName) } }.orElse(false)
+    }
+    return if (emulator) "an emulator of the AVD ${config.avdName} is running" else null
+}
+
+/**
  * `pouledroid local`: from a developer machine to a ready emulator pool.
  *
  * No root and no system service: everything lives in ~/.pouledroid. An existing Android
@@ -114,12 +127,21 @@ suspend fun localSetup(
     downloader: Downloader = httpDownload,
     javaHome: Path? = Platform.findJavaHome(),
     prepareSnapshot: suspend (Config) -> Unit = { EmulatorBackend(it).prepareSnapshot() },
+    inUse: (Config) -> String? = ::poolInUse,
 ): Config {
     home.createDirectories()
+
+    // The config of the pool that may be serving now, before --reconfigure rewrites it.
+    val previous = if (configPath.exists()) runCatching { Config.load(configPath) }.getOrNull() else null
+    fun refuseWhileInUse(config: Config?, change: String) {
+        val reason = listOfNotNull(previous, config).firstNotNullOfOrNull(inUse) ?: return
+        throw SetupException("$reason. Stop the pool (Ctrl+C where `pouledroid local` runs) before $change, then run this again.")
+    }
 
     if (configPath.exists() && !options.reconfigure) {
         say("Using $configPath")
     } else {
+        refuseWhileInUse(null, "reconfiguring it")
         val sdkRoot = options.sdk ?: Platform.findSdk() ?: (home / "android-sdk")
         writeConfig(configPath, localConfigValues(options, sdkRoot, home))
         say("Wrote $configPath")
@@ -147,6 +169,7 @@ suspend fun localSetup(
     // A snapshot only loads on the RAM size it was saved with: a new size means a new snapshot.
     val oldRam = avdRamMb(config.avdHome / "${config.avdName}.avd" / "config.ini")
     if (oldRam != null && oldRam != config.memoryMb && config.snapshotDir.exists()) {
+        refuseWhileInUse(config, "changing its RAM size")
         say("RAM changed from $oldRam to ${config.memoryMb} MB: the clean snapshot will be recreated")
         config.snapshotDir.toFile().deleteRecursively()
     }
