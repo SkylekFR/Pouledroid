@@ -3,8 +3,10 @@ package pouledroid.domain
 /**
  * Finds UI elements by text, resource id (full or short) and/or content description.
  *
- * Matching is a case-insensitive "contains" unless [exact] is set. When several elements
- * match, [index] picks one (0 = the first in screen order).
+ * Matching is a case-insensitive "contains" unless [exact] is set. Both sides go through
+ * [normalizeSpaces] first, so `1,99 €` written with a plain space matches the no-break space
+ * an app puts before the euro sign. When several elements match, [index] picks one
+ * (0 = the first in screen order).
  */
 data class Selector(
     val text: String? = null,
@@ -22,8 +24,8 @@ data class Selector(
 
     private fun same(actual: String, wanted: String?): Boolean = when {
         wanted == null -> true
-        exact -> actual == wanted
-        else -> actual.contains(wanted, ignoreCase = true)
+        exact -> normalizeSpaces(actual) == normalizeSpaces(wanted)
+        else -> normalizeSpaces(actual).contains(normalizeSpaces(wanted), ignoreCase = true)
     }
 
     /** The YAML form: only the fields that are set. */
@@ -88,6 +90,31 @@ data class Selector(
             return null
         }
     }
+}
+
+/**
+ * Turns every kind of space into a plain space, collapses runs of them into one and trims the ends.
+ *
+ * Apps format numbers and prices with no-break spaces (U+00A0), narrow no-break spaces (U+202F,
+ * used by French formatting), figure spaces (U+2007) and other Unicode space separators, and text
+ * can contain line breaks or tabs. None of them can be told apart from a normal space when read in
+ * the UI tree or typed in a selector, so they are all compared as one plain space.
+ */
+fun normalizeSpaces(value: String): String {
+    val result = StringBuilder(value.length)
+    var pendingSpace = false
+    for (char in value) {
+        // Kotlin's isWhitespace covers both Java whitespace (tabs, line breaks...) and every
+        // Unicode space separator, including the no-break ones that Java's isWhitespace leaves out.
+        if (char.isWhitespace()) {
+            pendingSpace = result.isNotEmpty()
+        } else {
+            if (pendingSpace) result.append(' ')
+            pendingSpace = false
+            result.append(char)
+        }
+    }
+    return result.toString()
 }
 
 /** Shows a YAML value in an error message the way the user wrote it. */

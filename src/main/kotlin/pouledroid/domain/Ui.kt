@@ -45,11 +45,15 @@ data class Node(
     val interesting: Boolean
         get() = text.isNotEmpty() || description.isNotEmpty() || resourceId.isNotEmpty() || clickable || focused
 
-    /** One line for the agent, e.g. `[12] Button text="Login" id=login {clickable} @(540,1200)`. */
+    /**
+     * One line for the agent, e.g. `[12] Button text="Login" id=login {clickable} @(540,1200)`.
+     * Text and description are shown with [normalizeSpaces], as selectors compare them, so what
+     * the agent copies from here matches (and a multi-line text stays on one line).
+     */
     fun describe(): String {
         val parts = mutableListOf("[$index]", className.substringAfterLast('.'))
-        if (text.isNotEmpty()) parts += "text=\"$text\""
-        if (description.isNotEmpty()) parts += "desc=\"$description\""
+        if (text.isNotEmpty()) parts += "text=\"${normalizeSpaces(text)}\""
+        if (description.isNotEmpty()) parts += "desc=\"${normalizeSpaces(description)}\""
         if (resourceId.isNotEmpty()) parts += "id=$shortId"
         val flags = buildList {
             if (clickable) add("clickable")

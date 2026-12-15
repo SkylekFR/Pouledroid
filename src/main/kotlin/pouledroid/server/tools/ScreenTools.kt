@@ -4,12 +4,15 @@ import pouledroid.domain.JourneyException
 import pouledroid.domain.Selector
 import pouledroid.domain.describeScreen
 import pouledroid.server.AppContext
+import pouledroid.server.Param
+import pouledroid.server.ParamType
 import pouledroid.server.ToolRegistry
 import pouledroid.server.boolean
 import pouledroid.server.image
 import pouledroid.server.integer
 import pouledroid.server.number
 import pouledroid.server.string
+import pouledroid.server.stringMap
 import pouledroid.server.text
 
 /** Live tools only look for an element briefly; journeys wait longer by default. */
@@ -20,6 +23,15 @@ private fun space() = string(
     "space", "screenshot: coordinates of the last screenshot image; device: real device pixels (as in ui_tree)",
     default = "screenshot", choices = SPACES,
 )
+
+/** A selector sent as JSON strings, with `exact` and `index` turned back into a boolean and a number. */
+private fun selectorData(raw: Map<String, String>): Map<String, Any> = raw.mapValues { (key, value) ->
+    when (key) {
+        "exact" -> value == "true"
+        "index" -> value.toIntOrNull() ?: throw JourneyException("within: index must be a number, got '$value'")
+        else -> value
+    }
+}
 
 /**
  * Seeing the screen and interacting with it. Every input is a journey step, so it can be
@@ -115,15 +127,37 @@ fun ToolRegistry.screenTools(app: AppContext) {
     }
 
     tool(
-        "swipe", "Swipe from (x1,y1) to (x2,y2). To scroll content down, swipe upwards.",
-        string("lease_id"), number("x1"), number("y1"), number("x2"), number("y2"),
+        "swipe",
+        """Swipe from (x1,y1) to (x2,y2), or in a direction (the finger's movement: to scroll
+        content down, swipe up). A direction swipe runs across the middle of the screen, clear of
+        app bars and sticky footers; with within (a selector such as {"id": "terms"} or
+        {"text": "I agree"}) it runs inside that element, e.g. the scrollable text of a consent
+        screen. x1..y2 are ignored when direction is set.""",
+        string("lease_id"),
+        Param("x1", ParamType.NUMBER, optional = true), Param("y1", ParamType.NUMBER, optional = true),
+        Param("x2", ParamType.NUMBER, optional = true), Param("y2", ParamType.NUMBER, optional = true),
+        string("direction", "finger direction, instead of coordinates", optional = true, choices = listOf("up", "down", "left", "right")),
+        stringMap("within", "only with direction: a selector (text, id, desc, exact, index) of the element to swipe inside"),
         integer("duration_ms", default = 300), space(),
     ) { args ->
         val session = app.sessions.get(args.string("lease_id"))
-        val (a, b) = session.toDevice(args.double("x1"), args.double("y1"), args.string("space"))
-        val (c, d) = session.toDevice(args.double("x2"), args.double("y2"), args.string("space"))
-        session.perform(mapOf("swipe" to mapOf("from" to listOf(a, b), "to" to listOf(c, d), "duration_ms" to args.int("duration_ms"))))
-        text("swiped device ($a,$b) -> ($c,$d)")
+        val direction = args.stringOrNull("direction")
+        val within = args.stringMap("within").takeIf { it.isNotEmpty() }?.let(::selectorData)
+        if (direction != null) {
+            val step = buildMap<String, Any> {
+                put("direction", direction)
+                within?.let { put("within", it) }
+                put("duration_ms", args.int("duration_ms"))
+            }
+            session.perform(mapOf("swipe" to step))
+            text("swiped $direction" + (within?.let { " within [${Selector.parse(it).describe()}]" } ?: ""))
+        } else {
+            if (within != null) throw JourneyException("within only goes with direction")
+            val (a, b) = session.toDevice(args.double("x1"), args.double("y1"), args.string("space"))
+            val (c, d) = session.toDevice(args.double("x2"), args.double("y2"), args.string("space"))
+            session.perform(mapOf("swipe" to mapOf("from" to listOf(a, b), "to" to listOf(c, d), "duration_ms" to args.int("duration_ms"))))
+            text("swiped device ($a,$b) -> ($c,$d)")
+        }
     }
 
     tool(

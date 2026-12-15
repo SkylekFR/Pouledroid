@@ -156,6 +156,25 @@ class ServerTest {
     }
 
     @Test
+    fun `swipe takes coordinates, or a direction optionally inside an element`() = runBlocking<Unit> {
+        TestClient.connect(server.url, token = TOKEN).use { c ->
+            val lease = mapOf("lease_id" to c.call("acquire_device", mapOf("label" to "a")).json["lease_id"]!!.jsonPrimitive.content)
+            val inside = c.call("swipe", lease + mapOf("direction" to "up", "within" to mapOf("text" to "Sign in", "exact" to "true")))
+            assertFalse(inside.isError, inside.text)
+            assertEquals("swiped up within [text='Sign in', exact=true]", inside.text)
+            assertEquals("swiped left", c.call("swipe", lease + mapOf("direction" to "left")).text)
+            assertEquals("swiped device (1,2) -> (3,4)", c.call("swipe", lease + mapOf("x1" to 1, "y1" to 2, "x2" to 3, "y2" to 4, "space" to "device")).text)
+
+            val noPoints = c.call("swipe", lease)
+            assertTrue(noPoints.isError)
+            assertEquals("x1 is required", noPoints.text)
+            val withinPoints = c.call("swipe", lease + mapOf("x1" to 1, "y1" to 2, "x2" to 3, "y2" to 4, "within" to mapOf("text" to "OK")))
+            assertTrue(withinPoints.isError)
+            assertContains(withinPoints.text, "within only goes with direction")
+        }
+    }
+
+    @Test
     fun `file and network failures reach the agent with their reason`() = runBlocking<Unit> {
         TestClient.connect(server.url, token = TOKEN).use { c ->
             val lease = c.call("acquire_device", mapOf("label" to "a")).json["lease_id"]!!.jsonPrimitive.content

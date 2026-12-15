@@ -78,9 +78,55 @@ object Platform {
         return Path(System.getProperty("java.home")).takeIf { it.isDirectory() }
     }
 
-    fun totalRamMb(): Long {
-        val os = ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean
-        return os?.totalMemorySize?.div(1024 * 1024) ?: 8192
+    private val osBean get() = ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean
+
+    fun totalRamMb(): Long = osBean?.totalMemorySize?.div(1024 * 1024) ?: 8192
+
+    /**
+     * RAM the system could hand to new programs right now, in MB: what is free plus what the OS
+     * would give back without swapping (caches). Linux: MemAvailable from /proc/meminfo. macOS: free,
+     * inactive and speculative pages from `vm_stat` (the JVM's "free memory" leaves out the file cache
+     * macOS keeps in otherwise unused RAM, so it is far too low there). Elsewhere, or if those fail:
+     * the JVM's free physical memory.
+     */
+    fun availableRamMb(): Long {
+        val measured = try {
+            when {
+                isLinux -> memAvailableMb(File("/proc/meminfo").readText())
+                isMac -> runForOutput(listOf("vm_stat"))?.let(::vmStatAvailableMb)
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+        // In a container /proc/meminfo shows the host's RAM; the JVM's total honours the container's limit.
+        return minOf(measured ?: osBean?.freeMemorySize?.div(1024 * 1024) ?: totalRamMb(), totalRamMb())
+    }
+
+    /** MemAvailable from the text of /proc/meminfo, in MB. */
+    fun memAvailableMb(meminfo: String): Long? =
+        Regex("""^MemAvailable:\s+(\d+) kB""", RegexOption.MULTILINE).find(meminfo)
+            ?.groupValues?.get(1)?.toLong()?.div(1024)
+
+    /** Free + inactive + speculative pages from the output of macOS's `vm_stat`, in MB. */
+    fun vmStatAvailableMb(vmStat: String): Long? {
+        val pageSize = Regex("""page size of (\d+) bytes""").find(vmStat)?.groupValues?.get(1)?.toLong() ?: return null
+        fun pages(name: String) = Regex("""^Pages $name:\s+(\d+)""", RegexOption.MULTILINE).find(vmStat)
+            ?.groupValues?.get(1)?.toLong()
+        val free = pages("free") ?: return null
+        val reclaimable = (pages("inactive") ?: 0) + (pages("speculative") ?: 0)
+        return (free + reclaimable) * pageSize / (1024 * 1024)
+    }
+
+    /** Runs a short command (it must not hang) and returns its output, or null if it fails. */
+    private fun runForOutput(command: List<String>): String? {
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) || process.exitValue() != 0) {
+            process.destroyForcibly()
+            return null
+        }
+        return output
     }
 
     val cpuCount: Int get() = Runtime.getRuntime().availableProcessors()

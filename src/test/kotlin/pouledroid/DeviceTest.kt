@@ -14,6 +14,7 @@ import pouledroid.domain.JourneyException
 import pouledroid.domain.ScreenSize
 import pouledroid.domain.Selector
 import pouledroid.domain.keycode
+import pouledroid.domain.normalizeSpaces
 import pouledroid.domain.parseUiXml
 import javax.imageio.ImageIO
 import kotlin.test.Test
@@ -64,6 +65,37 @@ class DeviceTest {
         assertNull(Selector(text = "Sign", exact = true).find(nodes))
         assertNull(Selector(text = "sign", index = 1).find(nodes))
         assertContains(Selector(desc = "email").find(nodes)!!.describe(), "{clickable,focused}")
+    }
+
+    @Test
+    fun `selectors and the UI tree treat every kind of space as a plain space`() {
+        val price = "1,99\u00A0€"           // no-break space, as Android formats a price
+        val french = "1\u202F234,50\u00A0€" // narrow no-break space as thousands separator
+        val figureSpace = "\u2007"
+        val nodes = parseUiXml(
+            "<hierarchy>" +
+                """<node text="$price" resource-id="" class="android.widget.TextView" content-desc="Prix$figureSpace:  $price" bounds="[0,0][10,10]" />""" +
+                """<node text="$french" resource-id="" class="android.widget.TextView" content-desc="" bounds="[0,20][10,30]" />""" +
+                """<node text="Line one&#10;line two" resource-id="" class="android.widget.TextView" content-desc="" bounds="[0,40][10,50]" />""" +
+                "</hierarchy>",
+        )
+        assertEquals(price, nodes[0].text)
+        assertNotNull(Selector(text = "1,99 €", exact = true).find(nodes))
+        assertNotNull(Selector(text = "1,99 €").find(nodes))
+        assertNotNull(Selector(text = price, exact = true).find(nodes))
+        assertNotNull(Selector(desc = "prix : 1,99 €").find(nodes))
+        assertNotNull(Selector(text = "1 234,50 €", exact = true).find(nodes))
+        assertNotNull(Selector(text = "one line two", exact = false).find(nodes))
+        assertNull(Selector(text = "1,9 €").find(nodes))
+
+        // What the UI tree prints is plain text that matches when copied into a selector.
+        val printed = nodes[0].describe()
+        assertContains(printed, "text=\"1,99 €\"")
+        assertContains(printed, "desc=\"Prix : 1,99 €\"")
+        assertContains(nodes[2].describe(), "text=\"Line one line two\"")
+        val copied = Regex("text=\"([^\"]*)\"").find(printed)!!.groupValues[1]
+        assertEquals(nodes[0], Selector(text = copied, exact = true).find(nodes))
+        assertEquals("a b c", normalizeSpaces(" a\u00A0\u00A0b\t\n c\u3000"))
     }
 
     @Test

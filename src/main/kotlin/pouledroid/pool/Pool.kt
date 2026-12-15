@@ -24,7 +24,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
-import pouledroid.ADB_AUTODISCOVER_MAX
 import pouledroid.Config
 import pouledroid.domain.Device
 import pouledroid.domain.LeaseException
@@ -42,7 +41,11 @@ private val log = Logger.getLogger("pouledroid.pool")
 enum class SlotState { BOOTING, IDLE, LEASED, RESETTING, STOPPING }
 
 /** One agent's exclusive right to use one emulator. */
-class Lease(val id: String, val instance: Instance, val label: String) {
+class Lease(val id: String, instance: Instance, val label: String) {
+    /** The emulator; replaced when a reset before use restarts it (same port and serial). */
+    @Volatile var instance: Instance = instance
+        internal set
+
     val port get() = instance.port
     val serial get() = instance.serial
 
@@ -330,20 +333,40 @@ class Pool(
         }
     }
 
-    /** Resets a freshly leased device if its previous holder left it dirty. */
-    private suspend fun resetIfDirty(lease: Lease) {
-        val slot = lock.withLock { slots[lease.port]?.takeIf { it.lease === lease && it.dirty } } ?: return
-        try {
-            lease.keepAlive { backend.reset(lease.instance) }
+    /**
+     * Resets a freshly leased device if its previous holder left it dirty. The slot is RESETTING
+     * meanwhile (still holding the lease), so the reaper does not take the restarting emulator
+     * for a dead one. The reset runs in [scope], so that close() waits for it.
+     */
+    private suspend fun resetIfDirty(lease: Lease) = lease.keepAlive { // so that it cannot expire meanwhile
+        val slot = lock.withLock {
+            slots[lease.port]?.takeIf { it.lease === lease && it.dirty }?.also { it.state = SlotState.RESETTING }
+        } ?: return@keepAlive
+        val resetting = scope.async { resetSlot(slot) }
+        val clean = try {
+            resetting.await()
         } catch (e: CancellationException) {
-            cleanup { lock.withLock { if (leases[lease.id] === lease) endLease(lease, reset = true) } }
-            throw e
-        } catch (e: Exception) {
-            log.warning("reset of port ${slot.port} before use failed ($e); stopping it")
-            drop(slot)
-            throw PoolException("could not reset ${lease.serial} before use: ${e.message}; try again")
+            // The reset goes on in the background; once over, the slot is idle and clean.
+            cleanup { lock.withLock { if (slot.lease === lease) giveUpLease(slot, lease) } }
+            currentCoroutineContext().ensureActive() // we were cancelled ourselves: keep that cancellation
+            throw PoolException("pool is shutting down") // the pool cancelled the reset
         }
-        lock.withLock { if (slot.lease === lease) slot.dirty = false }
+        if (!clean) {
+            if (closed) throw PoolException("pool is shutting down")
+            throw PoolException("could not reset ${lease.serial} before use (see the server log); try again")
+        }
+    }
+
+    /** Ends a lease whose holder left before using it. Call with [lock] held. */
+    private fun giveUpLease(slot: Slot, lease: Lease) {
+        lease.end()
+        if (leases.remove(lease.id, lease)) leaseEnded(lease.id)
+        slot.lease = null
+        if (slot.state == SlotState.LEASED) { // its reset was already over
+            slot.state = SlotState.IDLE
+            slot.idleSince = now()
+        }
+        signalChange()
     }
 
     /** Gives back a slot reserved for a boot that failed or was cancelled, so it frees capacity. */
@@ -427,34 +450,51 @@ class Pool(
 
     /**
      * A port to boot a new emulator on, or null if we are at capacity. Scans the whole range
-     * adb can discover: some ports may be held by emulators we don't own (Android Studio's).
+     * adb can discover, from the top (see [emulatorPorts]): some ports may be held by emulators
+     * we don't own (Android Studio's).
      * [capacity] limits how many we run, not which ports.
      */
     private fun freePort(): Int? {
         if (slots.size >= capacity) return null
-        return (0 until ADB_AUTODISCOVER_MAX).map { config.basePort + 2 * it }
-            .filter { it <= 5584 }
-            .firstOrNull { !slots.containsKey(it) && backend.isPortFree(it) }
+        return emulatorPorts(config.basePort).firstOrNull { !slots.containsKey(it) && backend.isPortFree(it) }
     }
 
-    private suspend fun resetSlot(slot: Slot) {
-        try {
+    /**
+     * Resets the emulator of a RESETTING slot; runs in [scope]. Afterwards the slot goes back to
+     * its lease if it still has one (a reset before use), else it becomes idle. Returns false if
+     * the device was thrown away (the reset failed) or the pool closed meanwhile.
+     */
+    private suspend fun resetSlot(slot: Slot): Boolean {
+        val fresh = try {
             backend.reset(slot.instance!!)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e // the pool is closing: close() stops the emulator
+        } catch (e: CancellationException) {
+            throw e // the pool is closing: the backend stopped what it started, close() stops the rest
         } catch (e: Exception) {
             // A broken device: throw it away, a fresh one will boot when needed.
             log.warning("reset of port ${slot.port} failed ($e); stopping it")
             drop(slot)
-            return
+            return false
         }
-        lock.withLock {
-            if (slots[slot.port] === slot) {
-                slot.state = SlotState.IDLE
-                slot.idleSince = now()
+        // Published even if we are cancelled now, or close() would not know the new emulator.
+        val published = cleanup {
+            lock.withLock {
+                if (closed || slots[slot.port] !== slot || slot.state != SlotState.RESETTING) return@withLock false
+                slot.instance = fresh
+                slot.dirty = false
+                val lease = slot.lease
+                if (lease != null) {
+                    lease.instance = fresh
+                    slot.state = SlotState.LEASED
+                } else {
+                    slot.state = SlotState.IDLE
+                    slot.idleSince = now()
+                }
+                true
             }
         }
+        if (!published) stopQuietly(fresh)
         signalChange()
+        return published
     }
 
     /** Stops a slot's emulator and frees the slot, ending its lease if it has one. */
@@ -491,7 +531,8 @@ class Pool(
     private suspend fun ensureWarm() {
         val toBoot = lock.withLock {
             var ready = slots.values.count {
-                it.state == SlotState.IDLE || it.state == SlotState.RESETTING || (it.state == SlotState.BOOTING && it.warm)
+                it.state == SlotState.IDLE || (it.state == SlotState.RESETTING && it.lease == null) ||
+                    (it.state == SlotState.BOOTING && it.warm)
             }
             if (closed) return
             buildList {

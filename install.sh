@@ -175,7 +175,7 @@ if [[ ! -f $AVD_HOME/$AVD_NAME.ini ]]; then
   IMAGE=""
   for api in $APIS; do
     candidate="system-images;android-${api};${VARIANT};${ABI}"
-    say "Installing $candidate (about 1.5 GB, be patient)"
+    say "Installing $candidate (it takes about 4 GB on disk, be patient)"
     if "$SDKMANAGER" --sdk_root="$SDK" --install "$candidate" >/dev/null; then IMAGE=$candidate; break; fi
     warn "$candidate could not be installed"
   done

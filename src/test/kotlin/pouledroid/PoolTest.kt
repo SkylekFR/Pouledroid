@@ -14,6 +14,7 @@ import pouledroid.domain.PoolBusyException
 import pouledroid.pool.Backend
 import pouledroid.pool.Instance
 import pouledroid.pool.Pool
+import pouledroid.pool.emulatorPorts
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -150,9 +151,9 @@ class PoolTest {
     @Test
     fun `ports used by other emulators are skipped`() = runBlocking<Unit> {
         val (pool, backend) = makePool(capacity = 2)
-        backend.foreignPorts = setOf(5554, 5558) // Android Studio emulators, for instance
+        backend.foreignPorts = setOf(5584, 5580) // emulators we don't own
         val ports = listOf(async { pool.acquire("a") }, async { pool.acquire("b") }).awaitAll().map { it.port }
-        assertEquals(setOf(5556, 5560), ports.toSet())
+        assertEquals(setOf(5582, 5578), ports.toSet())
         // The capacity still caps how many *we* run.
         assertFailsWith<PoolBusyException> { pool.acquire("c", waitSeconds = 0.05) }
         pool.close()
@@ -268,6 +269,84 @@ class PoolTest {
         pool.acquire("test plan", clean = true) // ...so no second reset is needed
         assertEquals(2, backend.resets)
         pool.close()
+    }
+
+    @Test
+    fun `ports are taken from the top of adb's range, away from Android Studio's`() = runBlocking<Unit> {
+        assertEquals(16, emulatorPorts(5554).size)
+        assertEquals(listOf(5584, 5582), emulatorPorts(5554).take(2))
+        assertEquals(5554, emulatorPorts(5554).last())
+        assertEquals(listOf(5584, 5582, 5580), emulatorPorts(5580))
+        val (pool, _) = makePool(capacity = 2)
+        assertEquals(5584, pool.acquire("a").port)
+        assertEquals(5582, pool.acquire("b").port)
+        pool.close()
+    }
+
+    @Test
+    fun `a reset that restarts the emulator hands out the new instance`() = runBlocking<Unit> {
+        val (pool, backend) = makePool(capacity = 1)
+        val first = pool.acquire("a")
+        pool.release(first.id)
+        delay(50)
+        assertEquals("idle", pool.status().emulators.single().state)
+        val second = pool.acquire("b")
+        assertTrue(second.instance !== first.instance)
+        assertEquals(first.serial, second.serial)
+        assertEquals(second, pool.get(second.id))
+        assertEquals(1, backend.booted)
+        pool.close()
+    }
+
+    @Test
+    fun `a device restarting for a reset before use is not taken for a crash`() = runBlocking<Unit> {
+        val backend = FakeBackend(resetDelayMillis = 300)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        val old = pool.acquire("a")
+        pool.release(old.id, reset = false)
+        val clean = async { pool.acquire("test plan", clean = true) }
+        delay(100) // the emulator is down, restarting
+        assertEquals("resetting", pool.status().emulators.single().state)
+        pool.reapOnce()
+        val lease = withTimeout(2000) { clean.await() }
+        assertEquals(lease, pool.get(lease.id))
+        assertTrue(lease.instance !== old.instance)
+        assertEquals("leased", pool.status().emulators.single().state)
+        assertEquals(1, backend.booted)
+        assertEquals(0, backend.stopped)
+        pool.close()
+    }
+
+    @Test
+    fun `a clean acquisition cancelled during its reset leaves an idle clean device`() = runBlocking<Unit> {
+        val backend = FakeBackend(resetDelayMillis = 200)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        pool.release(pool.acquire("a").id, reset = false)
+        val agent = launch { pool.acquire("gone", clean = true) }
+        delay(50)
+        agent.cancel()
+        agent.join()
+        delay(300) // the reset finishes in the background
+        val emulator = pool.status().emulators.single()
+        assertEquals("idle", emulator.state)
+        assertEquals(null, emulator.leaseLabel)
+        pool.acquire("b", clean = true) // clean already: no second reset
+        assertEquals(1, backend.resets)
+        pool.close()
+    }
+
+    @Test
+    fun `close during a reset before use stops everything`() = runBlocking<Unit> {
+        val backend = FakeBackend(resetDelayMillis = 10_000)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        pool.release(pool.acquire("a").id, reset = false)
+        val agent = async { runCatching { pool.acquire("b", clean = true) } }
+        delay(50)
+        val elapsed = measureTime { pool.close() }
+        assertTrue(elapsed.inWholeSeconds < 5, "took $elapsed")
+        val result = withTimeout(2000) { agent.await() }
+        assertTrue(result.exceptionOrNull() is pouledroid.domain.PoolException, "$result")
+        assertEquals(emptyList(), pool.status().emulators)
     }
 }
 

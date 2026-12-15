@@ -3,19 +3,19 @@ package pouledroid.android
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import pouledroid.ADB_AUTODISCOVER_MAX
 import pouledroid.Config
 import pouledroid.Platform
 import pouledroid.domain.DeviceException
 import pouledroid.pool.Backend
 import pouledroid.pool.Instance
+import pouledroid.pool.emulatorPorts
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
 import kotlin.io.path.div
 
-/** Run after every boot and reset: a faster, more predictable UI for agents. */
+/** Run after every boot (a reset is a boot too): a faster, more predictable UI for agents. */
 private const val POST_BOOT_SHELL =
     "settings put global window_animation_scale 0; " +
         "settings put global transition_animation_scale 0; " +
@@ -27,12 +27,65 @@ private const val POST_BOOT_SHELL =
 
 private val log = Logger.getLogger("pouledroid.emulator")
 
+/** How many times [EmulatorBackend] starts an emulator whose network stays down before giving up. */
+private const val LAUNCH_ATTEMPTS = 3
+
+/** ping's first line once it has resolved the name, e.g. "PING host (142.250.75.227) 56(84) bytes of data.". */
+private val PING_RESOLVED = Regex("""PING \S+ \(([0-9A-Fa-f:.]+)\)""")
+
+/**
+ * Whether the device has a route to the internet and can resolve [host]. Only the name lookup
+ * matters, not the ping reply: some networks drop ICMP. Both commands exist on API 30-34 images.
+ */
+internal suspend fun networkWorks(adb: Adb, host: String): Boolean = try {
+    val route = adb.shell("ip route get 8.8.8.8", timeoutSeconds = 10.0)
+    route.exitCode == 0 && " dev " in route.text &&
+        PING_RESOLVED.containsMatchIn(adb.shell("ping -c 1 -W 2 ${shellQuote(host)}", timeoutSeconds = 15.0).text)
+} catch (e: DeviceException) {
+    false // adb timed out or lost the device: not ready
+}
+
+/**
+ * Waits until [networkWorks], at most [timeoutMillis]; false if it never does. Emulators cloned
+ * from one snapshot sometimes come up with a dead Wi-Fi link, so while the network is down this
+ * restarts the Wi-Fi (`svc wifi disable` then `enable`), right away and then every [remedyEveryMillis].
+ */
+internal suspend fun waitForNetwork(
+    adb: Adb,
+    host: String,
+    timeoutMillis: Long,
+    pollMillis: Long = 3000,
+    remedyEveryMillis: Long = 30_000,
+): Boolean {
+    val start = System.nanoTime()
+    var lastRemedyMillis: Long? = null
+    while (true) {
+        if (networkWorks(adb, host)) return true
+        val elapsedMillis = (System.nanoTime() - start) / 1_000_000
+        if (elapsedMillis >= timeoutMillis) return false
+        if (lastRemedyMillis == null || elapsedMillis - lastRemedyMillis >= remedyEveryMillis) {
+            log.info("no network on ${adb.serial} yet: restarting its Wi-Fi")
+            try {
+                adb.shell("svc wifi disable; sleep 1; svc wifi enable", timeoutSeconds = 15.0)
+            } catch (e: DeviceException) {
+                // Checked again below.
+            }
+            lastRemedyMillis = elapsedMillis
+        }
+        delay(pollMillis)
+    }
+}
+
 /**
  * The pool's [Backend], implemented with the Android emulator.
  *
  * Every instance runs the *same* AVD in `-read-only` mode and boots from one shared "clean"
- * snapshot. That means one AVD on disk instead of N copies, boots in seconds instead of a cold
- * boot, and a complete reset between agents by reloading the snapshot.
+ * snapshot. That means one AVD on disk instead of N copies, and a snapshot boot instead of a cold
+ * boot. A read-only emulator cannot load a snapshot through its console, so a reset stops the
+ * emulator and starts it again on the same port from the clean snapshot.
+ *
+ * An emulator counts as ready once Android has booted *and* (with `network_check`) its network
+ * works; one whose network stays down is stopped and replaced by a fresh start.
  */
 class EmulatorBackend(private val config: Config) : Backend {
     private val environment = config.environment()
@@ -95,23 +148,44 @@ class EmulatorBackend(private val config: Config) : Backend {
     }
 
     override suspend fun boot(port: Int): Instance {
-        val instance = startProcess(port, readOnly = true, snapshot = config.snapshot)
-        try {
-            waitBooted(instance)
-        } catch (e: Throwable) {
+        for (attempt in 1..LAUNCH_ATTEMPTS) {
+            if (attempt > 1) waitForPort(port)
+            val instance = startProcess(port, readOnly = true, snapshot = config.snapshot)
+            val online = try {
+                waitBooted(instance)
+                !config.networkCheck ||
+                    waitForNetwork(adb(instance), config.networkCheckHost, config.networkTimeoutSeconds * 1000L)
+            } catch (e: Throwable) {
+                stop(instance)
+                throw e
+            }
+            if (online) return instance
+            log.warning(
+                "emulator on port $port has no network after ${config.networkTimeoutSeconds}s " +
+                    "(start $attempt of $LAUNCH_ATTEMPTS): replacing it",
+            )
             stop(instance)
-            throw e
         }
-        return instance
+        throw DeviceException(
+            "emulator on port $port never got a working network (no route, or could not resolve ${config.networkCheckHost}) " +
+                "in $LAUNCH_ATTEMPTS starts; check the host's network, or set network_check = false for offline setups",
+        )
     }
 
-    override suspend fun reset(instance: Instance) {
-        val result = adb(instance).emu("avd", "snapshot", "load", config.snapshot, timeoutSeconds = 120.0)
-        if (result.exitCode != 0 || "KO" in result.text) {
-            throw DeviceException("snapshot load failed: ${result.text.trim().ifEmpty { result.errorText }}")
-        }
-        delay(1000)
-        waitBooted(instance, timeoutSeconds = 120)
+    /**
+     * Stops the emulator and starts it again on the same port from the clean snapshot. Loading the
+     * snapshot in place is not possible: the emulator refuses it with `-read-only`.
+     */
+    override suspend fun reset(instance: Instance): Instance {
+        stop(instance)
+        waitForPort(instance.port)
+        return boot(instance.port)
+    }
+
+    /** After a stop: the old emulator's ports can take a moment to be released. */
+    private suspend fun waitForPort(port: Int) {
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (!isPortFree(port) && System.nanoTime() < deadline) delay(250)
     }
 
     override fun isAlive(instance: Instance) = instance.process?.isAlive == true
@@ -146,7 +220,7 @@ class EmulatorBackend(private val config: Config) : Backend {
 
     /** One-off: cold-boots the AVD writable, tunes it, and saves the clean snapshot all instances share. */
     suspend fun prepareSnapshot() {
-        val port = (0 until ADB_AUTODISCOVER_MAX).map { config.basePort + 2 * it }.firstOrNull { isPortFree(it) }
+        val port = emulatorPorts(config.basePort).firstOrNull { isPortFree(it) }
             ?: throw DeviceException("no free emulator port between 5554 and 5584")
         runCommand(listOf(config.adbBin.toString(), "start-server"), 60.0, environment)
         val instance = startProcess(port, readOnly = false, snapshot = null)
