@@ -62,6 +62,8 @@ SVC_USER=pouledroid
 # A rerun without --profile keeps the profile already configured.
 PROFILE_GIVEN=$PROFILE; MEMORY_GIVEN=$MEMORY
 [[ -z $PROFILE && -f $CONF ]] && PROFILE=$(sed -n 's/^profile[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF")
+# ...and the RAM already configured, unless --profile or --memory says otherwise.
+[[ -z $PROFILE_GIVEN && -z $MEMORY && -f $CONF ]] && MEMORY=$(sed -n 's/^memory_mb[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' "$CONF")
 PROFILE=${PROFILE:-standard}
 LCD=""
 case "$PROFILE" in
@@ -188,6 +190,7 @@ OLD_RAM=$(sed -n 's/^hw.ramSize=\([0-9]*\).*/\1/p' "$CFG_INI")
 SNAP_DIR=$AVD_HOME/$AVD_NAME.avd/snapshots/pouledroid-clean
 if [[ -d $SNAP_DIR && -n $OLD_RAM && $OLD_RAM != "$MEMORY" ]]; then
   warn "RAM changed from $OLD_RAM to $MEMORY MB: the clean snapshot will be recreated"
+  systemctl stop pouledroid 2>/dev/null || true   # the running pool resets from that snapshot
   rm -rf "$SNAP_DIR"
 fi
 setini hw.ramSize "$MEMORY"
