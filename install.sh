@@ -21,6 +21,11 @@
 # Environment: POULEDROID_ZIP (a release zip URL or file, instead of the latest release)
 set -euo pipefail
 
+SCRIPT_SOURCE=${BASH_SOURCE[0]:-}
+SCRIPT_DIR="$(if [[ -n $SCRIPT_SOURCE && -f $SCRIPT_SOURCE ]]; then
+  cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd
+fi)"
+
 API=34; VARIANT=google_apis; MEMORY=2048; MAX=auto; WARM=1; PORT=8765; BIND=0.0.0.0
 KSM=0; SERVICE=1
 REPO="${POULEDROID_REPO:-https://github.com/SkylekFR/Pouledroid.git}"
@@ -171,7 +176,6 @@ setini fastboot.forceColdBoot no
 
 # ---------------------------------------------------------------- 6. pouledroid itself
 say "Installing pouledroid"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 WORK=$(mktemp -d)
 if [[ -n ${POULEDROID_ZIP:-} && $ZIP != http* ]]; then
   cp "$ZIP" "$WORK/pouledroid.zip"     # an explicit zip file wins
