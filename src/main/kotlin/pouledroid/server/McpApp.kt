@@ -115,6 +115,12 @@ fun Application.pouledroid(app: AppContext, managePool: Boolean = true) {
         // MCP requests are limited to 4 MiB, too small for most APKs in base64: upload them here
         // (the raw bytes as the body), then pass the returned server_path to install_apk or run_test_plan.
         post("/apks") {
+            // Agents and the CLI never send Origin; browsers always do on a POST. Refusing it, before
+            // reading the body, stops a web page from filling the disk of a tokenless localhost server.
+            if (call.request.header(HttpHeaders.Origin) != null) {
+                call.respondText(errorJson("uploads from a browser are not allowed"), ContentType.Application.Json, HttpStatusCode.Forbidden)
+                return@post
+            }
             try {
                 val path = app.uploads.save(call.receiveStream())
                 val body = kotlinx.serialization.json.buildJsonObject { put("server_path", kotlinx.serialization.json.JsonPrimitive(path.toString())) }

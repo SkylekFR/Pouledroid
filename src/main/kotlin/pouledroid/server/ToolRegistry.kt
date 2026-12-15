@@ -66,15 +66,18 @@ class Args(private val values: JsonObject, private val params: Map<String, Param
 
     fun int(name: String): Int = primitive(name)?.let {
         it.longOrNull?.toInt() ?: it.doubleOrNull?.toInt() ?: throw JourneyException("$name must be a number")
-    } ?: params.getValue(name).default as Int
+    } ?: default(name) as Int
 
     fun double(name: String): Double = primitive(name)?.let {
         it.doubleOrNull ?: throw JourneyException("$name must be a number")
-    } ?: (params.getValue(name).default as Number).toDouble()
+    } ?: (default(name) as Number).toDouble()
 
     fun bool(name: String): Boolean = primitive(name)?.let {
         it.booleanOrNull ?: throw JourneyException("$name must be true or false")
-    } ?: params.getValue(name).default as Boolean
+    } ?: default(name) as Boolean
+
+    /** The declared default of an argument the caller left out; none means it was required. */
+    private fun default(name: String): Any = params[name]?.default ?: throw JourneyException("$name is required")
 
     fun stringList(name: String): List<String> = when (val value = raw(name)) {
         null -> emptyList()

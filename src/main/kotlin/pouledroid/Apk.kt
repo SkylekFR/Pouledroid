@@ -30,6 +30,13 @@ import kotlin.io.path.outputStream
 
 const val MAX_APK_BYTES = 512L * 1024 * 1024
 
+/**
+ * Largest base64 APK accepted inside an MCP request (about 3 MB of APK). The decoded bytes and
+ * the text are both held in memory, and the server runs on a 256 MiB heap: bigger APKs go
+ * through `POST /apks` (streamed to disk) or a URL.
+ */
+const val MAX_BASE64_CHARS = 4 * 1024 * 1024
+
 /** Where an APK comes from: a path on the server, a URL, or base64 bytes uploaded by the agent. */
 sealed interface ApkSource {
     data class ServerPath(val path: String) : ApkSource
@@ -44,12 +51,29 @@ sealed interface ApkSource {
             if (given != 1) throw JourneyException("give exactly one APK source: a server path, a URL or base64 data")
             return when {
                 path != null -> ServerPath(path)
-                url != null -> {
-                    if (!url.startsWith("http://") && !url.startsWith("https://")) throw JourneyException("APK url must be http(s)")
-                    Url(url)
+                url != null -> Url(checkUrl(url))
+                else -> {
+                    if (base64!!.length > MAX_BASE64_CHARS) {
+                        throw JourneyException(
+                            "base64 APK too big (over ${MAX_BASE64_CHARS / (1024 * 1024)} MiB of text): " +
+                                "POST the APK to the server's /apks endpoint and pass the server path it returns, or give a URL",
+                        )
+                    }
+                    Upload(base64)
                 }
-                else -> Upload(base64!!)
             }
+        }
+
+        /** An http(s) URL with a host, that [URI] can parse; else a [JourneyException]. */
+        private fun checkUrl(url: String): String {
+            val uri = try {
+                URI(url)
+            } catch (e: java.net.URISyntaxException) {
+                throw JourneyException("APK url is not a valid URL: $url")
+            }
+            if (uri.scheme?.lowercase() !in setOf("http", "https")) throw JourneyException("APK url must be http(s): $url")
+            if (uri.host.isNullOrEmpty()) throw JourneyException("APK url has no host: $url")
+            return url
         }
     }
 }

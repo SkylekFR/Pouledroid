@@ -21,6 +21,12 @@ import pouledroid.domain.PouledroidException
 import pouledroid.journeys.PlanReport
 import io.ktor.client.engine.cio.CIO as ClientCIO
 
+/**
+ * The `/apks` endpoint next to the MCP endpoint, resolved relative to it so a reverse-proxy
+ * prefix is kept: `https://host/pouledroid/mcp` uploads to `https://host/pouledroid/apks`.
+ */
+fun apkUploadUrl(mcpUrl: String): String = java.net.URI(mcpUrl.trimEnd('/')).resolve("apks").toString()
+
 /** The server answered with an error. */
 class ServerException(message: String) : PouledroidException(message)
 
@@ -42,7 +48,7 @@ class PouledroidClient private constructor(
      * its path there, for `apk_server_path`. MCP requests themselves are limited to 4 MiB.
      */
     suspend fun uploadApk(apk: java.nio.file.Path): String {
-        val uploadUrl = java.net.URI(url).resolve("/apks").toString()
+        val uploadUrl = apkUploadUrl(url)
         val response = http.post(uploadUrl) {
             if (token.isNotEmpty()) header(HttpHeaders.Authorization, "Bearer $token")
             setBody(object : io.ktor.http.content.OutgoingContent.ReadChannelContent() {
