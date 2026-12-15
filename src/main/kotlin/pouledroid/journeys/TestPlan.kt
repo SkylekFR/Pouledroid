@@ -86,7 +86,7 @@ class TestPlanRunner(
         suspend fun runOne(journey: Journey): PlanEntry = slots.withPermit {
             val device = try {
                 devices.lease("test plan: ${journey.name}", waitSeconds)
-            } catch (e: PoolException) {
+            } catch (e: PouledroidException) {
                 return@withPermit PlanEntry(journey.name, error = e.message ?: "$e")
             }
             serials += device.executor.device.serial
@@ -98,7 +98,7 @@ class TestPlanRunner(
             } catch (e: java.io.IOException) {
                 PlanEntry(journey.name, error = "setup failed: ${e.message}")
             } finally {
-                devices.giveBack(device.leaseId)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { devices.giveBack(device.leaseId) }
             }
         }
 

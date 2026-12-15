@@ -193,4 +193,15 @@ class LocalSetupTest {
         assertTrue(config.capacity() >= 1)
         assertEquals(listOf("-no-metrics", "-no-snapshot"), config.extraArgs)
     }
+
+    @Test
+    fun `a config file name without a folder can be written`() {
+        val bare = Path("config-test-${System.nanoTime()}.toml") // like `pouledroid -c config.toml local`
+        try {
+            pouledroid.setup.writeConfig(bare, mapOf("port" to 1234))
+            assertContains(bare.readText(), "port = 1234")
+        } finally {
+            Files.deleteIfExists(bare)
+        }
+    }
 }

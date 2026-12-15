@@ -12,10 +12,12 @@ import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.request.header
+import io.ktor.server.request.receiveStream
 import io.ktor.server.request.path
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
@@ -95,8 +97,11 @@ private fun bearerAuth(token: String) = createApplicationPlugin("BearerAuth") {
     }
 }
 
+private fun errorJson(message: String) =
+    kotlinx.serialization.json.buildJsonObject { put("error", kotlinx.serialization.json.JsonPrimitive(message)) }.toString()
+
 /**
- * The HTTP application: MCP on /mcp, plus /healthz and /status. With [managePool], the pool
+ * The HTTP application: MCP on /mcp, plus /healthz, /status and /apks (APK uploads). With [managePool], the pool
  * starts with the server and all emulators are stopped when it stops.
  */
 fun Application.pouledroid(app: AppContext, managePool: Boolean = true) {
@@ -106,6 +111,19 @@ fun Application.pouledroid(app: AppContext, managePool: Boolean = true) {
         get("/healthz") { call.respondText("""{"ok": true}""", ContentType.Application.Json) }
         get("/status") {
             call.respondText(Json.encodeToString(PoolStatus.serializer(), app.pool.status()), ContentType.Application.Json)
+        }
+        // MCP requests are limited to 4 MiB, too small for most APKs in base64: upload them here
+        // (the raw bytes as the body), then pass the returned server_path to install_apk or run_test_plan.
+        post("/apks") {
+            try {
+                val path = app.uploads.save(call.receiveStream())
+                val body = kotlinx.serialization.json.buildJsonObject { put("server_path", kotlinx.serialization.json.JsonPrimitive(path.toString())) }
+                call.respondText(body.toString(), ContentType.Application.Json, HttpStatusCode.Created)
+            } catch (e: pouledroid.domain.PouledroidException) {
+                call.respondText(errorJson(e.message ?: "$e"), ContentType.Application.Json, HttpStatusCode.PayloadTooLarge)
+            } catch (e: java.io.IOException) {
+                call.respondText(errorJson("upload failed: ${e.message}"), ContentType.Application.Json, HttpStatusCode.BadRequest)
+            }
         }
     }
     // Checking the Host header protects a localhost server from malicious web pages. Behind a

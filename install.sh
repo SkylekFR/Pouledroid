@@ -201,12 +201,12 @@ setini fastboot.forceColdBoot no
 say "Installing pouledroid"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 WORK=$(mktemp -d)
-if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/build.gradle.kts" && -d "$SCRIPT_DIR/src/main/kotlin/pouledroid" ]]; then
-  # Run from a clone: build that code.
+if [[ -n ${POULEDROID_ZIP:-} && $ZIP != http* ]]; then
+  cp "$ZIP" "$WORK/pouledroid.zip"     # an explicit zip file wins
+elif [[ -z ${POULEDROID_ZIP:-} && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/build.gradle.kts" && -d "$SCRIPT_DIR/src/main/kotlin/pouledroid" ]]; then
+  # Run from a clone, with no zip asked for: build that code.
   (cd "$SCRIPT_DIR" && ./gradlew --quiet --no-daemon distZip)
   cp "$SCRIPT_DIR/build/distributions/pouledroid.zip" "$WORK/pouledroid.zip"
-elif [[ $ZIP != http* ]]; then
-  cp "$ZIP" "$WORK/pouledroid.zip"
 elif ! curl -fsSL -o "$WORK/pouledroid.zip" "$ZIP"; then
   # No release yet: build the latest code.
   git clone -q --depth 1 "$REPO" "$WORK/src"

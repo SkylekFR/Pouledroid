@@ -242,7 +242,7 @@ sudo systemctl restart pouledroid # after editing /etc/pouledroid/config.toml
 
 To change what every device starts from (preinstalled apps, a signed-in account, locale), stop the service, boot the AVD writable, set it up, save the `pouledroid-clean` snapshot again, and restart. `pouledroid prepare` automates the default version of this.
 
-HTTP endpoints: `/mcp` (MCP Streamable HTTP), `/status` (JSON, needs the token), `/healthz` (no auth).
+HTTP endpoints: `/mcp` (MCP Streamable HTTP), `/status` (JSON, needs the token), `/healthz` (no auth), and `POST /apks` (upload an APK as the raw request body, needs the token; returns the `server_path` to pass to `install_apk` or `run_test_plan`). MCP requests are limited to 4 MiB, so APKs bigger than about 3 MB go through `/apks`; `pouledroid run --apk` does this for you.
 
 ## Security
 

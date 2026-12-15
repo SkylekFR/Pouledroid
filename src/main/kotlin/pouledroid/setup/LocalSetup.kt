@@ -40,7 +40,7 @@ private fun toml(value: Any): String = when (value) {
 }
 
 fun writeConfig(path: Path, values: Map<String, Any>) {
-    path.parent.createDirectories()
+    path.toAbsolutePath().parent.createDirectories() // a bare "config.toml" has no parent
     val body = StringBuilder("# pouledroid local configuration (written by `pouledroid local`)\n")
     values.forEach { (key, value) -> body.append("$key = ${toml(value)}\n") }
     path.writeText(body)

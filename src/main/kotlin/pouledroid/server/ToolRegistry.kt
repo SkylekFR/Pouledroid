@@ -150,6 +150,10 @@ class ToolRegistry(private val server: Server) {
         CallToolResult(listOf(TextContent(e.message ?: e.toString())), isError = true)
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
+    } catch (e: java.io.IOException) {
+        // A file or network problem the caller can often fix (a wrong path, an unwritable folder).
+        log.warning("tool $tool failed: $e")
+        CallToolResult(listOf(TextContent("Error executing tool $tool: ${e.javaClass.simpleName}: ${e.message}")), isError = true)
     } catch (e: Exception) {
         log.severe("tool $tool failed: ${e.stackTraceToString()}")
         CallToolResult(listOf(TextContent("Error executing tool $tool")), isError = true)
