@@ -15,7 +15,7 @@ class Pouledroid < Formula
   depends_on "python@3.12"
 
   def install
-    python = Formula["python@3.12"].opt_bin/"python3.12"
+    python = formula_opt_bin("python@3.12")/"python3.12"
     system python, "-m", "venv", libexec
     # Dependencies (mcp, pydantic, pillow, ...) are installed from PyPI wheels. That is fine for
     # a tap; homebrew-core would require every dependency vendored as a source resource.
