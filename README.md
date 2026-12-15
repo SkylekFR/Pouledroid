@@ -147,7 +147,7 @@ Choose at setup how heavy each emulator is: `pouledroid local --profile light`, 
 | System image | Google APIs, API 34 | the same image |
 | Guest RAM | 2048 MB | 1536 MB, and a low-RAM device (`-lowram`) |
 | Screen | 1080x2400 | 720x1280: smaller screenshots and UI dumps, so fewer tokens per agent action |
-| Background apps | as shipped | assistant, media apps, ads measurement, telemetry, printing and screensavers disabled in the clean snapshot; fewer cached processes; no account sync |
+| Background apps | as shipped | assistant, media apps, ads measurement, telemetry, printing and screensavers disabled in the clean snapshot; fewer cached processes; no Google account, so nothing syncs |
 | Still works | everything | Play Services (Firebase, Google Sign-In, FCM), WebView, Chrome, camera, contacts, dialer, `adb shell` |
 
 The light profile fits more emulators on the same machine, and the stock emulator tools all keep working. It reports itself as a low-RAM device, so apps that check `ActivityManager.isLowRamDevice()` behave as they would on a low-end phone. Test on `standard` when that matters.

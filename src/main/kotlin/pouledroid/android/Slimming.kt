@@ -31,11 +31,13 @@ val SLIM_PACKAGES = listOf(
     "com.android.bluetoothmidiservice",
 )
 
-/** Fewer cached background processes, no account sync, Bluetooth radio off. */
+/**
+ * Fewer cached background processes, Bluetooth radio off. There is no account sync to turn
+ * off: a fresh emulator has no Google account, so nothing syncs until an app signs one in.
+ */
 const val SLIM_SETTINGS =
     "settings put global background_process_limit 4; " +
         "settings put global activity_manager_constants max_cached_processes=4; " +
-        "settings put global auto_sync 0; " +
         "settings put global bluetooth_on 0"
 
 /**

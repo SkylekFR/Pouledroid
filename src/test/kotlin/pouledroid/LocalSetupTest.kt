@@ -159,6 +159,19 @@ class LocalSetupTest {
         assertEquals(2, harness.calls.count { "avdmanager" in it[0] })
     }
 
+    @Test
+    fun `a new RAM size recreates the clean snapshot`() = runTest {
+        val first = harness.setup(LocalOptions(sdk = harness.sdk))
+        val marker = (first.snapshotDir / "snapshot.pb").also { it.writeText("old") }
+        harness.setup(LocalOptions(sdk = harness.sdk, reconfigure = true))
+        assertTrue(marker.exists(), "same RAM: the snapshot is kept")
+
+        val config = harness.setup(LocalOptions(sdk = harness.sdk, memoryMb = 3072, reconfigure = true))
+        assertTrue(!marker.exists(), "new RAM: the old snapshot is gone")
+        assertTrue(config.snapshotDir.exists(), "and a new one was made")
+        assertContains((config.avdHome / "pouledroid-base.avd" / "config.ini").readText(), "hw.ramSize=3072")
+    }
+
     private fun systemImageName(api: Int, variant: String) = pouledroid.android.systemImage(api, variant)
 
     @Test

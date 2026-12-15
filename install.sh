@@ -61,7 +61,7 @@ SVC_USER=pouledroid
 # Each profile has its own AVD and snapshot: switching profile keeps the other one on disk.
 # A rerun without --profile keeps the profile already configured.
 PROFILE_GIVEN=$PROFILE; MEMORY_GIVEN=$MEMORY
-[[ -z $PROFILE && -f $CONF ]] && PROFILE=$(sed -n 's/^profile = "\(.*\)"/\1/p' "$CONF")
+[[ -z $PROFILE && -f $CONF ]] && PROFILE=$(sed -n 's/^profile[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF")
 PROFILE=${PROFILE:-standard}
 LCD=""
 case "$PROFILE" in
@@ -72,7 +72,8 @@ esac
 VARIANT=${VARIANT:-google_apis}
 # ATD images don't exist for every API level: fall back to older ones (same rule as `pouledroid local`).
 APIS=${API:-34}
-if [[ $VARIANT == *_atd ]]; then APIS=$(seq "${API:-34}" -1 30 | tr '\n' ' '); fi
+# ATD images don't exist for every API: without an explicit --api, try older ones too.
+if [[ -z $API && $VARIANT == *_atd ]]; then APIS=$(seq 34 -1 30 | tr '\n' ' '); fi
 
 say()  { printf '\n\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -182,6 +183,13 @@ if [[ ! -f $AVD_HOME/$AVD_NAME.ini ]]; then
 fi
 CFG_INI=$AVD_HOME/$AVD_NAME.avd/config.ini
 setini() { if grep -q "^$1=" "$CFG_INI"; then sed -i "s|^$1=.*|$1=$2|" "$CFG_INI"; else echo "$1=$2" >> "$CFG_INI"; fi; }
+# A snapshot only loads on the RAM size it was saved with: a new size means a new clean snapshot.
+OLD_RAM=$(sed -n 's/^hw.ramSize=\([0-9]*\).*/\1/p' "$CFG_INI")
+SNAP_DIR=$AVD_HOME/$AVD_NAME.avd/snapshots/pouledroid-clean
+if [[ -d $SNAP_DIR && -n $OLD_RAM && $OLD_RAM != "$MEMORY" ]]; then
+  warn "RAM changed from $OLD_RAM to $MEMORY MB: the clean snapshot will be recreated"
+  rm -rf "$SNAP_DIR"
+fi
 setini hw.ramSize "$MEMORY"
 setini hw.keyboard yes
 setini hw.gpu.enabled yes
@@ -258,7 +266,7 @@ screenshot_max_side = 1280
 EOF
 else
   # Keep the token and any edits; follow a new --profile or --memory.
-  setconf() { if grep -q "^$1 = " "$CONF"; then sed -i "s|^$1 = .*|$1 = $2|" "$CONF"; else echo "$1 = $2" >> "$CONF"; fi; }
+  setconf() { if grep -Eq "^$1[[:space:]]*=" "$CONF"; then sed -Ei "s|^$1[[:space:]]*=.*|$1 = $2|" "$CONF"; else echo "$1 = $2" >> "$CONF"; fi; }
   if [[ -n $PROFILE_GIVEN ]]; then setconf profile "\"$PROFILE\""; setconf avd_name "\"$AVD_NAME\""; fi
   if [[ -n $PROFILE_GIVEN || -n $MEMORY_GIVEN ]]; then setconf memory_mb "$MEMORY"; fi
 fi
@@ -283,7 +291,6 @@ EOF
 fi
 
 # ---------------------------------------------------------------- 9. snapshot
-SNAP_DIR=$AVD_HOME/$AVD_NAME.avd/snapshots/pouledroid-clean
 if [[ ! -d $SNAP_DIR ]]; then
   say "Booting the AVD once to create the clean snapshot (can take 2-10 min)"
   systemctl stop pouledroid 2>/dev/null || true

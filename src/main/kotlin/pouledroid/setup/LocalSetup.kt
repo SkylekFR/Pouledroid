@@ -14,6 +14,7 @@ import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.div
 import kotlin.io.path.exists
+import kotlin.io.path.readLines
 import kotlin.io.path.writeText
 
 /** The choices of `pouledroid local`. */
@@ -141,6 +142,12 @@ suspend fun localSetup(
     } else {
         installMissing(sdk, sdk.missingPackages(null))
     }
+    // A snapshot only loads on the RAM size it was saved with: a new size means a new snapshot.
+    val oldRam = avdRamMb(config.avdHome / "${config.avdName}.avd" / "config.ini")
+    if (oldRam != null && oldRam != config.memoryMb && config.snapshotDir.exists()) {
+        say("RAM changed from $oldRam to ${config.memoryMb} MB: the clean snapshot will be recreated")
+        config.snapshotDir.toFile().deleteRecursively()
+    }
     sdk.configureAvd(config.avdName, config.memoryMb, config.emulatorProfile.hardware)
 
     if (!config.snapshotDir.exists()) {
@@ -150,3 +157,9 @@ suspend fun localSetup(
     }
     return config
 }
+
+/** The hw.ramSize of an AVD's config.ini, in MB ("2048" or "2048M"), or null if unknown. */
+private fun avdRamMb(configIni: Path): Int? =
+    if (!configIni.exists()) null
+    else configIni.readLines().firstOrNull { it.startsWith("hw.ramSize=") }
+        ?.substringAfter('=')?.trim()?.removeSuffix("M")?.toIntOrNull()
