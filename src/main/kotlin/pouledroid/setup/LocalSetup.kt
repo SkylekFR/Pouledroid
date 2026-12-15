@@ -59,7 +59,7 @@ fun localConfigValues(options: LocalOptions, sdk: Path, home: Path): Map<String,
     "min_warm" to options.warm,
     "memory_mb" to options.memoryMb,
     "cores" to 2,
-    "ram_reserve_mb" to 6144, // leave room for the IDE, the browser and the agents themselves
+    "ram_reserve_mb" to 2048, // headroom on top of what is already in use: the IDE and browser grow
     "idle_shutdown_s" to 600,
     "lease_ttl_s" to 900,
     "headless" to !options.showWindows,

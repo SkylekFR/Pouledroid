@@ -90,7 +90,7 @@ pouledroid runs the emulators as one pool, on your machine or on a server, and *
 * **Its own AVD**, `pouledroid-base`, in `~/.pouledroid/avd`, so it never touches the AVDs Android Studio lists.
 * **Lives alongside Android Studio.** Emulator ports already used by your own emulators are skipped.
 * **Agents can use the device directly.** The lease returns the serial (for example `emulator-5556`), so an agent can also run `adb -s emulator-5556 …` or `ANDROID_SERIAL=emulator-5556 ./gradlew connectedAndroidTest` on its own device.
-* **Sized for a workstation.** With `--max auto`, it sizes the pool from the RAM actually free when it starts (so a running Android Studio or emulator counts), keeps 6 GB of that for your IDE and browser, and logs the computation. Set `--max 2`, for example, for a hard ceiling.
+* **Sized for a workstation.** With `--max auto`, it sizes the pool from the RAM actually free when it starts (so a running Android Studio or emulator counts), keeps 2 GB of that as headroom for your IDE and browser to grow, and logs the computation. Set `--max 2`, for example, for a hard ceiling.
 
 | Option | Default | |
 |---|---|---|
