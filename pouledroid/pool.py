@@ -262,7 +262,7 @@ class Pool:
     # ----------------------------------------------------------- reaper
     async def reap_once(self) -> None:
         now = time.monotonic()
-        expired = [l.id for l in self._leases.values() if now - l.last_seen > self.cfg.lease_ttl_s]
+        expired = [l.id for l in self._leases.values() if now - l.last_seen >= self.cfg.lease_ttl_s]
         for lid in expired:
             log.info("lease %s expired", lid)
             try:
@@ -281,7 +281,7 @@ class Pool:
             for s in idle:
                 if surplus <= 0:
                     break
-                if now - s.idle_since > self.cfg.idle_shutdown_s and s not in dead:
+                if now - s.idle_since >= self.cfg.idle_shutdown_s and s not in dead:
                     idle_extra.append(s)
                     surplus -= 1
         for s in dead:
