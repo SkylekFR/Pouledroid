@@ -1,10 +1,16 @@
 package pouledroid
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import pouledroid.android.Adb
+import pouledroid.android.CommandResult
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -90,6 +96,39 @@ class ServerTest {
             val answer = client.call("screenshot", mapOf("lease_id" to lease))
             assertTrue(answer.isError)
             assertContains(answer.text, "PNG")
+        }
+    }
+
+    @Test
+    fun `cancelled acquisition releases its lease while fetching screen details`() = runBlocking<Unit> {
+        val screenDetailsStarted = CompletableDeferred<Unit>()
+        val backend = FakeBackend(adbFactory = { instance ->
+            val delegate = FakeAdb(instance.serial)
+            object : Adb {
+                override val serial = delegate.serial
+
+                override suspend fun run(vararg args: String, timeoutSeconds: Double): CommandResult {
+                    if (args.getOrNull(1)?.contains("dumpsys window displays") == true) {
+                        screenDetailsStarted.complete(Unit)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                    return delegate.run(*args, timeoutSeconds = timeoutSeconds)
+                }
+            }
+        })
+        val isolatedServer = TestServer(
+            Config(host = "127.0.0.1", token = TOKEN, maxEmulators = "1", minWarm = 0, stateDir = createTempDirectory("pouledroid-cancel")),
+            backend,
+        )
+        try {
+            val acquisition = launch { pouledroid.server.tools.acquireDevice(isolatedServer.app, "cancelled", 0.0) }
+            withTimeout(2000) { screenDetailsStarted.await() }
+            acquisition.cancelAndJoin()
+            val status = isolatedServer.pool.status().emulators.single()
+            assertFalse(status.state == "leased", "cancelled acquisition retained a lease: $status")
+            assertEquals(null, status.leaseLabel)
+        } finally {
+            isolatedServer.close()
         }
     }
 

@@ -24,7 +24,8 @@ fun ToolRegistry.appTools(app: AppContext) {
     ) { args ->
         val source = ApkSource.of(args.stringOrNull("server_path"), args.stringOrNull("url"), args.stringOrNull("base64_data"))!!
         // A download and install can outlast lease_ttl_s: the lease is kept (and owned) until it is over.
-        text(app.sessions.use(args.string("lease_id")) { app.installer.install(it.device, source, args.bool("grant_permissions")) })
+        val session = app.sessions.get(args.string("lease_id"))
+        text(session.exclusive { app.installer.install(session.device, source, args.bool("grant_permissions")) })
     }
 
     tool(

@@ -141,7 +141,7 @@ fun ToolRegistry.journeyTools(app: AppContext) {
     ) { args ->
         val session = app.sessions.get(args.string("lease_id"))
         val journey = app.store.get(args.string("name"))
-        session.replay {
+        session.exclusive {
             val result = JourneyRunner(session.executor, app.config.runsPath).run(
                 journey, args.stringMap("params"), screenshotOnFailure = args.bool("screenshot_on_failure"),
             )

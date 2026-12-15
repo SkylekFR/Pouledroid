@@ -2,6 +2,7 @@ package pouledroid
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import pouledroid.domain.LeaseException
@@ -67,7 +68,7 @@ class SessionTest {
             val started = CompletableDeferred<Unit>()
             val finish = CompletableDeferred<Unit>()
             val replay = async {
-                session.replay {
+                session.exclusive {
                     started.complete(Unit)
                     finish.await()
                     session.executor.execute(mapOf("sleep" to 0))
@@ -75,11 +76,16 @@ class SessionTest {
             }
             started.await()
             val step = async { session.perform(mapOf("sleep" to 0)) }
+            val install = async(start = CoroutineStart.UNDISPATCHED) {
+                session.exclusive { server.app.installer.install(session.device, ApkSource.Upload("YQ==")) }
+            }
             delay(50)
             assertFalse(step.isCompleted)
+            assertFalse(install.isCompleted)
             finish.complete(Unit)
             replay.await()
             step.await()
+            install.await()
             assertEquals(listOf(mapOf("sleep" to 0)), session.stopRecording { it.steps })
         }
     }
