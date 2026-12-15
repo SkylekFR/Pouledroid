@@ -185,4 +185,54 @@ class DeviceTest {
         val error = assertFailsWith<DeviceException> { runCommand(listOf("sh", "-c", "sleep 30"), timeoutSeconds = 0.5) }
         assertContains(error.message!!, "timed out")
     }
+
+    @Test
+    fun `a command's output and exit code are returned`() = runBlocking {
+        if (Platform.isWindows) return@runBlocking // uses sh
+        val result = runCommand(listOf("sh", "-c", "printf out; printf err >&2; exit 3"))
+        assertEquals(3 to "out", result.exitCode to result.text)
+        assertEquals("err", result.errorText)
+    }
+
+    @Test
+    fun `the timeout includes output held open by a background child`() = runBlocking {
+        if (Platform.isWindows) return@runBlocking // uses sh
+        val started = System.nanoTime()
+        val error = assertFailsWith<DeviceException> {
+            runCommand(listOf("sh", "-c", "sleep 5 & sleep 0.1"), timeoutSeconds = 1.0)
+        }
+        assertContains(error.message!!, "timed out")
+        assertTrue(System.nanoTime() - started < 3_000_000_000L)
+    }
+
+    @Test
+    fun `a command that prints too much is stopped`() = runBlocking {
+        if (Platform.isWindows) return@runBlocking // uses sh
+        for (script in listOf("yes", "yes >&2")) {
+            val started = System.nanoTime()
+            val error = assertFailsWith<DeviceException> {
+                runCommand(listOf("sh", "-c", script), timeoutSeconds = 30.0, maxOutputBytes = 1024 * 1024)
+            }
+            assertContains(error.message!!, "larger than 1 MiB")
+            assertTrue(System.nanoTime() - started < 10_000_000_000L)
+        }
+    }
+
+    @Test
+    fun `the screen size follows the rotation`() = runTest {
+        var displays = "    init=1080x2400 420dpi cur=2400x1080 app=2400x1017 rng=1080x1017-2400x2337\n"
+        val adb = object : pouledroid.android.Adb {
+            override val serial = "emulator-5554"
+            override suspend fun run(vararg args: String, timeoutSeconds: Double) = when {
+                args[1].startsWith("dumpsys window displays") -> pouledroid.android.CommandResult(0, displays)
+                args[1] == "wm size" -> pouledroid.android.CommandResult(0, "Physical size: 1080x2400\n")
+                else -> pouledroid.android.CommandResult(0, "")
+            }
+        }
+        val device = AdbDevice(adb)
+        assertEquals(ScreenSize(2400, 1080), device.screenSize())
+        // Rotated back: not cached.
+        displays = "    init=1080x2400 420dpi cur=1080x2400 app=1080x2337 rng=1080x1017-2400x2337\n"
+        assertEquals(ScreenSize(1080, 2400), device.screenSize())
+    }
 }

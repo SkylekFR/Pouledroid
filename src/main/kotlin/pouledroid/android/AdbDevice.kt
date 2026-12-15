@@ -35,7 +35,6 @@ fun inputTextArgument(text: String): String {
 /** A [Device] driven over adb and UI Automator. The only class that knows adb's command strings. */
 class AdbDevice(private val adb: Adb) : Device {
     override val serial: String get() = adb.serial
-    private var cachedSize: ScreenSize? = null
 
     // ---- Input
 
@@ -138,13 +137,22 @@ class AdbDevice(private val adb: Adb) : Device {
         return Screenshot(toJpeg(rgb, quality = 0.8f), ScreenSize(image.width, image.height), scale)
     }
 
+    /**
+     * The screen as it is now, rotation included. `wm size` gives the natural (portrait) size,
+     * so a landscape app would get swipes outside the screen; `dumpsys window displays` has the
+     * current one ("cur=2400x1080"). Not cached: the screen can rotate at any time.
+     */
     override suspend fun screenSize(): ScreenSize {
-        cachedSize?.let { return it }
+        val displays = adb.shell("dumpsys window displays | grep -E 'cur=[0-9]+x[0-9]+'", timeoutSeconds = 10.0)
+        Regex("""\bcur=(\d+)x(\d+)""").find(displays.text)?.let {
+            return ScreenSize(it.groupValues[1].toInt(), it.groupValues[2].toInt())
+        }
+        // Fallback when dumpsys doesn't say: the natural size, which is right in portrait.
         val output = adb.shell("wm size", timeoutSeconds = 10.0).check("wm size").text
         // "Override size" is listed after "Physical size", and wins.
         val match = Regex("""(\d+)x(\d+)""").findAll(output).lastOrNull()
             ?: throw DeviceException("cannot read screen size: ${output.trim()}")
-        return ScreenSize(match.groupValues[1].toInt(), match.groupValues[2].toInt()).also { cachedSize = it }
+        return ScreenSize(match.groupValues[1].toInt(), match.groupValues[2].toInt())
     }
 
     override suspend fun androidVersion(): String =

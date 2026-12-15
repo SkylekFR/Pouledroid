@@ -25,6 +25,9 @@ class AdbProcess(
     override val serial: String,
     private val environment: Map<String, String>? = null,
 ) : Adb {
-    override suspend fun run(vararg args: String, timeoutSeconds: Double) =
-        runCommand(listOf(adbBin.toString(), "-s", serial, *args), timeoutSeconds, environment)
+    override suspend fun run(vararg args: String, timeoutSeconds: Double): CommandResult {
+        // exec-out carries binary data (screenshots, a few MB); everything else is text.
+        val limit = if (args.firstOrNull() == "exec-out") MAX_OUTPUT_BYTES else MAX_TEXT_OUTPUT_BYTES
+        return runCommand(listOf(adbBin.toString(), "-s", serial, *args), timeoutSeconds, environment, limit)
+    }
 }
