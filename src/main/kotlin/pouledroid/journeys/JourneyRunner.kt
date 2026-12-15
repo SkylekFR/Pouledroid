@@ -9,6 +9,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import kotlin.io.path.div
 import kotlin.io.path.writeBytes
 import kotlin.io.path.writeText
@@ -116,7 +117,7 @@ class JourneyRunner(private val executor: StepExecutor, private val artifactsDir
         stopOnFailure: Boolean = true,
         screenshotOnFailure: Boolean = true,
     ): JourneyResult {
-        val steps = journey.resolvedSteps(params)
+        val steps = journey.validatedSteps(params)
         val start = System.nanoTime()
         val results = mutableListOf<StepResult>()
         var ok = true
@@ -159,7 +160,9 @@ class JourneyRunner(private val executor: StepExecutor, private val artifactsDir
     private fun saveArtifacts(result: JourneyResult, dir: Path) {
         try {
             Files.createDirectories(dir)
-            val stem = "${result.journey}-${LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))}"
+            // A unique id per run: the same journey can fail in parallel runs within the same second.
+            val time = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+            val stem = "${result.journey}-$time-${UUID.randomUUID().toString().take(8)}"
             (dir / "$stem.txt").writeText(result.summary(screenLines = 10_000))
             result.screenshot?.let { (dir / "$stem.jpg").writeBytes(it) }
             result.artifacts = "${dir / stem}.*" // a glob for display; "*" is not a valid Windows path character

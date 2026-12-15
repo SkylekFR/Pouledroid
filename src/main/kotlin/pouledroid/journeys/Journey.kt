@@ -22,10 +22,14 @@ data class Journey(
     val params: Map<String, String> = emptyMap(),
     val steps: List<Step> = emptyList(),
 ) {
+    /**
+     * Checks the journey's structure. An action argument that holds a `{{placeholder}}` is only
+     * checked once its value is known: see [validatedSteps].
+     */
     fun validate() {
         validateJourneyName(name)
         if (steps.isEmpty()) throw JourneyException("a journey needs at least one step")
-        steps.forEachIndexed { i, step -> Actions.validate(step, i + 1) }
+        steps.forEachIndexed { i, step -> Actions.validate(step, i + 1, allowPlaceholders = true) }
     }
 
     fun toYaml(): String = Yaml.write(
@@ -44,6 +48,10 @@ data class Journey(
         return steps.map { substitute(it, all) as Step }
     }
 
+    /** [resolvedSteps], each fully validated, so a bad parameter value fails before anything runs. */
+    fun validatedSteps(values: Map<String, String> = emptyMap()): List<Step> =
+        resolvedSteps(values).also { steps -> steps.forEachIndexed { i, step -> Actions.validate(step, i + 1) } }
+
     companion object {
         fun fromYaml(text: String, name: String? = null): Journey {
             val data = Yaml.parse(text) as? Map<*, *>
@@ -58,10 +66,13 @@ data class Journey(
             return journey
         }
 
-        /** A journey of one step, written as YAML: "tap: OK" or "- tap: OK". */
+        /** A journey of one step, written as YAML: "tap: OK", "tap:\n  text: OK" or "- tap: OK". */
         fun singleStep(stepYaml: String): Journey {
-            val body = if (stepYaml.trimStart().startsWith("-")) stepYaml else "- $stepYaml"
-            return Journey(name = "step", steps = stepsOf(Yaml.parse(body))).also { it.validate() }
+            val steps = when (val parsed = Yaml.parse(stepYaml)) {
+                is Map<*, *> -> listOf(parsed)
+                else -> parsed
+            }
+            return Journey(name = "step", steps = stepsOf(steps)).also { it.validate() }
         }
 
         private fun stepsOf(value: Any?): List<Step> = when (value) {
@@ -87,11 +98,33 @@ fun substitute(value: Any?, params: Map<String, String>): Any? = when (value) {
     else -> value
 }
 
-/** The opposite of [substitute]: replaces recorded literal values by their `{{name}}` placeholder. */
-fun parametrize(value: Any?, params: Map<String, String>): Any? = when (value) {
-    is String -> params.entries.sortedByDescending { it.value.length }.filter { it.value.isNotEmpty() }
-        .fold(value) { text, (name, literal) -> text.replace(literal, "{{$name}}") }
-    is List<*> -> value.map { parametrize(it, params) }
-    is Map<*, *> -> value.entries.associate { (k, v) -> k.toString() to parametrize(v, params) }
+/** True if [value], or any string inside it, holds a `{{placeholder}}`. */
+fun hasPlaceholder(value: Any?): Boolean = when (value) {
+    is String -> PARAMETER.containsMatchIn(value)
+    is List<*> -> value.any(::hasPlaceholder)
+    is Map<*, *> -> value.values.any(::hasPlaceholder)
+    else -> false
+}
+
+/**
+ * The opposite of [substitute]: replaces recorded literal values by their `{{name}}` placeholder.
+ *
+ * Each string is scanned once, so a placeholder already put in is never rewritten by another
+ * parameter (email "bob" and password "e" give "{{email}}", not "{{{{password}}mail}}").
+ * When several values match at the same place, the longest wins.
+ */
+fun parametrize(value: Any?, params: Map<String, String>): Any? {
+    val byLiteral = linkedMapOf<String, String>()
+    params.entries.filter { it.value.isNotEmpty() }.sortedByDescending { it.value.length }
+        .forEach { (name, literal) -> byLiteral.putIfAbsent(literal, name) }
+    if (byLiteral.isEmpty()) return value
+    val literals = Regex(byLiteral.keys.joinToString("|") { Regex.escape(it) })
+    return replaceLiterals(value, literals, byLiteral)
+}
+
+private fun replaceLiterals(value: Any?, literals: Regex, byLiteral: Map<String, String>): Any? = when (value) {
+    is String -> literals.replace(value) { match -> "{{${byLiteral.getValue(match.value)}}}" }
+    is List<*> -> value.map { replaceLiterals(it, literals, byLiteral) }
+    is Map<*, *> -> value.entries.associate { (k, v) -> k.toString() to replaceLiterals(v, literals, byLiteral) }
     else -> value
 }

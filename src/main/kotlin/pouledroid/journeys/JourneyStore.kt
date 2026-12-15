@@ -1,8 +1,10 @@
 package pouledroid.journeys
 
 import pouledroid.domain.JourneyException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import kotlin.io.path.deleteExisting
 import kotlin.io.path.div
 import kotlin.io.path.exists
@@ -54,7 +56,19 @@ class YamlJourneyStore(val root: Path) : JourneyStore {
         journey.validate()
         Files.createDirectories(root)
         val file = path(journey.name)
-        file.writeText(journey.toYaml())
+        // Write a temporary file next to it, then swap it in: readers and concurrent saves
+        // never see a half-written journey.
+        val temp = Files.createTempFile(root, ".${journey.name}-", ".tmp")
+        try {
+            temp.writeText(journey.toYaml())
+            try {
+                Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: AtomicMoveNotSupportedException) {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
+        }
         return file.toString()
     }
 
