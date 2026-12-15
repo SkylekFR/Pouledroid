@@ -23,7 +23,8 @@ fun ToolRegistry.appTools(app: AppContext) {
         boolean("grant_permissions", default = true),
     ) { args ->
         val source = ApkSource.of(args.stringOrNull("server_path"), args.stringOrNull("url"), args.stringOrNull("base64_data"))!!
-        text(app.installer.install(app.sessions.get(args.string("lease_id")).device, source, args.bool("grant_permissions")))
+        // A download and install can outlast lease_ttl_s: the lease is kept (and owned) until it is over.
+        text(app.sessions.use(args.string("lease_id")) { app.installer.install(it.device, source, args.bool("grant_permissions")) })
     }
 
     tool(
@@ -64,7 +65,7 @@ fun ToolRegistry.appTools(app: AppContext) {
         "list_packages", "List installed package names (third-party only by default).",
         string("lease_id"), string("contains", default = ""), boolean("third_party_only", default = true),
     ) { args ->
-        val packages = app.sessions.get(args.string("lease_id")).device.packages(args.bool("third_party_only"))
+        val packages = app.sessions.use(args.string("lease_id")) { it.device.packages(args.bool("third_party_only")) }
         text(packages.filter { args.string("contains") in it }.joinToString("\n").ifEmpty { "(none)" })
     }
 
@@ -74,8 +75,8 @@ fun ToolRegistry.appTools(app: AppContext) {
         "MyTag:D *:S" or "*:E". clear=True empties the buffer after reading.""",
         string("lease_id"), integer("lines", default = 200), string("filter", default = ""), boolean("clear", default = false),
     ) { args ->
-        val device = app.sessions.get(args.string("lease_id")).device
-        text(device.logcat(args.int("lines"), args.string("filter"), args.bool("clear")).takeLast(60_000))
+        val log = app.sessions.use(args.string("lease_id")) { it.device.logcat(args.int("lines"), args.string("filter"), args.bool("clear")) }
+        text(log.takeLast(60_000))
     }
 
     if (app.config.allowShell) {
@@ -83,10 +84,8 @@ fun ToolRegistry.appTools(app: AppContext) {
             "shell", "Run a shell command on the device (adb shell) and return exit code + output.",
             string("lease_id"), string("command"), integer("timeout_seconds", default = 60),
         ) { args ->
-            val session = app.sessions.get(args.string("lease_id"))
-            val command = args.string("command")
-            val result = session.device.shell(command, args.int("timeout_seconds").toDouble())
-            if (result.exitCode == 0) session.record(mapOf("shell" to command))
+            // Recorded as a shell step (with its timeout) when it succeeds.
+            val result = app.sessions.get(args.string("lease_id")).shell(args.string("command"), args.int("timeout_seconds").toDouble())
             text("exit=${result.exitCode}\n${result.output.takeLast(60_000)}")
         }
     }

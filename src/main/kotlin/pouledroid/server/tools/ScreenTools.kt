@@ -45,10 +45,10 @@ fun ToolRegistry.screenTools(app: AppContext) {
         string("lease_id"),
         integer("max_side", default = 0),
     ) { args ->
-        val session = app.sessions.get(args.string("lease_id"))
         val maxSide = args.int("max_side").takeIf { it > 0 } ?: app.config.screenshotMaxSide
-        val shot = session.device.screenshot(maxSide)
-        session.screenshotScale = shot.scale
+        val shot = app.sessions.use(args.string("lease_id")) { session ->
+            session.device.screenshot(maxSide).also { session.screenshotScale = it.scale }
+        }
         var note = "device ${shot.deviceSize.width}x${shot.deviceSize.height}px"
         if (shot.scale < 1.0) note += ", image scaled x${"%.3f".format(shot.scale)} (tap/swipe default to image coordinates)"
         image(shot.jpeg, note)
@@ -63,7 +63,7 @@ fun ToolRegistry.screenTools(app: AppContext) {
         boolean("all_nodes", default = false),
         integer("max_nodes", default = 300),
     ) { args ->
-        val nodes = app.sessions.get(args.string("lease_id")).device.uiNodes()
+        val nodes = app.sessions.use(args.string("lease_id")) { it.device.uiNodes() }
         val maxNodes = args.int("max_nodes")
         val tree = if (args.bool("all_nodes")) {
             nodes.take(maxNodes).joinToString("\n") { it.describe() }

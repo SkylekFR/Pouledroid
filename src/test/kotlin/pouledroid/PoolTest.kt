@@ -357,3 +357,89 @@ private class SlowBoot(val fake: FakeBackend, private val bootMillis: Long) : Ba
         fake.boot(port)
     }
 }
+
+class PoolHandoverTest {
+    private fun makePool(capacity: Int = 1, backend: FakeBackend = FakeBackend()) =
+        Pool(Config(minWarm = 0, maxEmulators = "$capacity"), backend, reaperIntervalSeconds = 3600.0) to backend
+
+    @Test
+    fun `a release stops the holder's running operations before the device is handed out`() = runBlocking<Unit> {
+        val (pool, _) = makePool()
+        val lease = pool.acquire("a")
+        val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+        val journey = async {
+            runCatching {
+                lease.keepAlive {
+                    try {
+                        delay(10_000) // a long replay
+                    } finally {
+                        withContext(NonCancellable) { delay(200) } // it takes a moment to stop
+                        stopped.set(true)
+                    }
+                }
+            }
+        }
+        delay(50)
+        pool.release(lease.id, reset = false)
+        assertEquals("releasing", pool.status().emulators.single().state)
+        val next = pool.acquire("b", waitSeconds = 5.0)
+        assertTrue(stopped.get(), "the next agent got the device while the old journey still ran")
+        val error = withTimeout(2000) { journey.await() }.exceptionOrNull()
+        assertTrue(error is LeaseException, "$error")
+        assertContains(error.message!!, "released")
+        assertEquals("b", next.label)
+        pool.close()
+    }
+
+    @Test
+    fun `an operation started on a released lease fails`() = runBlocking<Unit> {
+        val (pool, _) = makePool()
+        val lease = pool.acquire("a")
+        pool.release(lease.id)
+        assertFailsWith<LeaseException> { lease.keepAlive { } }
+        pool.close()
+    }
+
+    @Test
+    fun `an idle emulator that died is replaced, not handed out`() = runBlocking<Unit> {
+        val (pool, backend) = makePool()
+        val first = pool.acquire("a")
+        pool.release(first.id, reset = false)
+        backend.kill(first.port)
+        val second = withTimeout(2000) { pool.acquire("b", waitSeconds = 1.0) }
+        assertEquals(2, backend.booted)
+        assertEquals(second, pool.get(second.id)) // alive
+        pool.close()
+    }
+
+    @Test
+    fun `an agent waiting for ports held by other emulators sees them free up`() = runBlocking<Unit> {
+        val (pool, backend) = makePool(capacity = 1)
+        backend.foreignPorts = emulatorPorts(Config().basePort).toSet()
+        val agent = async { pool.acquire("a", waitSeconds = 30.0) }
+        delay(100)
+        assertFalse(agent.isCompleted)
+        backend.foreignPorts = emptySet() // Android Studio's emulators exit: the pool is not told
+        val elapsed = measureTime { withTimeout(5000) { agent.await() } }
+        assertTrue(elapsed.inWholeSeconds < 4, "took $elapsed")
+        pool.close()
+    }
+
+    @Test
+    fun `acquisitions cancelled at any moment of their boot never leave a lease behind`() = runBlocking<Unit> {
+        val (pool, backend) = makePool(backend = FakeBackend(bootDelayMillis = 5))
+        val port = emulatorPorts(Config().basePort).first()
+        repeat(60) { i ->
+            var got: pouledroid.pool.Lease? = null
+            val agent = launch { got = pool.acquire("gone-$i", waitSeconds = 5.0) }
+            delay((i % 10).toLong())
+            agent.cancel()
+            agent.join()
+            got?.let { pool.release(it.id, reset = false) } // the agent did get it: its own to give back
+            assertTrue(pool.status().emulators.none { it.state == "leased" }, "${pool.status()}")
+            backend.kill(port) // so that the next acquisition boots again
+        }
+        pool.acquire("b", waitSeconds = 1.0) // the device is still free for the next agent
+        pool.close()
+    }
+}

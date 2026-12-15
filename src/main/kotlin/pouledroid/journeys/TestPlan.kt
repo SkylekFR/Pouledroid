@@ -88,7 +88,7 @@ class TestPlanRunner(
         val serials = ConcurrentHashMap.newKeySet<String>()
         val start = System.nanoTime()
 
-        suspend fun runOne(journey: Journey): PlanEntry = slots.withPermit {
+        suspend fun runOne(journey: Journey, apk: ApkSource?): PlanEntry = slots.withPermit {
             val device = try {
                 devices.lease("test plan: ${journey.name}", waitSeconds)
             } catch (e: PouledroidException) {
@@ -109,7 +109,11 @@ class TestPlanRunner(
             }
         }
 
-        val entries = coroutineScope { journeys.map { async { runOne(it) } }.awaitAll() }
+        suspend fun runAll(apk: ApkSource?) = coroutineScope { journeys.map { async { runOne(it, apk) } }.awaitAll() }
+
+        // The APK is downloaded or decoded once for the whole plan, then installed from that file
+        // on every device; the file is kept until the last journey is over.
+        val entries = if (apk == null) runAll(null) else installer.withLocalCopy(apk) { local -> runAll(local) }
         return PlanResult(entries, (System.nanoTime() - start) / 1e9, serials.size)
     }
 }
