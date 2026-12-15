@@ -157,6 +157,28 @@ class LocalSetupTest {
     }
 
     @Test
+    fun `a zip extracts into a relative destination, and unsafe entries are refused`() {
+        val tmp = createTempDirectory(Path("build"), "zip-test")
+        val zip = tmp / "t.zip"
+        ZipOutputStream(zip.outputStream()).use {
+            it.putNextEntry(ZipEntry("cmdline-tools/source.properties"))
+            it.write("Pkg.Revision=1\n".toByteArray())
+            it.closeEntry()
+        }
+        // "./build/..." keeps its "./" unless the destination is normalized too.
+        val relative = Path(".") / tmp.toString() / "out"
+        extractZip(zip, relative)
+        assertTrue((tmp / "out" / "cmdline-tools" / "source.properties").exists())
+
+        val evil = tmp / "evil.zip"
+        ZipOutputStream(evil.outputStream()).use {
+            it.putNextEntry(ZipEntry("../escaped"))
+            it.closeEntry()
+        }
+        assertFailsWith<IllegalArgumentException> { extractZip(evil, relative) }
+    }
+
+    @Test
     fun `platform helpers`() {
         assertTrue(Platform.totalRamMb() > 0)
         assertTrue(Platform.systemImageAbi() in setOf("x86_64", "arm64-v8a"))
