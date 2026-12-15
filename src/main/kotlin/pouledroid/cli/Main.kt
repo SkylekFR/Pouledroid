@@ -54,6 +54,7 @@ class Pouledroid : CliktCommand(name = "pouledroid") {
 fun configureLogging(verbose: Boolean) {
     System.setProperty("java.util.logging.SimpleFormatter.format", "%1\$tF %1\$tT %4\$s %3\$s: %5\$s%6\$s%n")
     System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", if (verbose) "debug" else "warn")
+    System.setProperty("kotlin-logging.logStartupMessage", "false")
     Logger.getLogger("pouledroid").level = if (verbose) Level.FINE else Level.INFO
 }
 

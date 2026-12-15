@@ -16,12 +16,15 @@
 #   --bind ADDR        listen address                                  (default 0.0.0.0)
 #   --ksm              enable kernel same-page merging (RAM dedup between identical emulators)
 #   --no-service       install but do not create/start the systemd service
-#   --repo URL         git URL to fetch pouledroid from when not run inside a clone
+#   --repo URL         git URL to build pouledroid from when there is no release to download
+#
+# Environment: POULEDROID_ZIP (a release zip URL or file, instead of the latest release)
 set -euo pipefail
 
 API=34; VARIANT=google_apis; MEMORY=2048; MAX=auto; WARM=1; PORT=8765; BIND=0.0.0.0
 KSM=0; SERVICE=1
 REPO="${POULEDROID_REPO:-https://github.com/SkylekFR/Pouledroid.git}"
+ZIP="${POULEDROID_ZIP:-https://github.com/SkylekFR/Pouledroid/releases/latest/download/pouledroid.zip}"
 CMDLINE_TOOLS_VERSION="${CMDLINE_TOOLS_VERSION:-13114758}"
 
 while [[ $# -gt 0 ]]; do
@@ -36,14 +39,14 @@ while [[ $# -gt 0 ]]; do
     --ksm) KSM=1; shift;;
     --no-service) SERVICE=0; shift;;
     --repo) REPO="$2"; shift 2;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
 
 PREFIX=/opt/pouledroid
 SDK=$PREFIX/android-sdk
-VENV=$PREFIX/venv
+APP=$PREFIX/app
 STATE=/var/lib/pouledroid
 AVD_HOME=$STATE/avd
 CONF_DIR=/etc/pouledroid
@@ -69,21 +72,43 @@ say "Installing system packages"
 if command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq curl unzip git python3 python3-venv python3-pip ca-certificates >/dev/null
-  apt-get install -y -qq openjdk-17-jre-headless >/dev/null 2>&1 || apt-get install -y -qq default-jre-headless >/dev/null
+  apt-get install -y -qq curl unzip git ca-certificates openssl >/dev/null
+  # pouledroid runs on Java 21+ (the Android SDK tools on 17+). A JDK, so it can also build from source.
+  apt-get install -y -qq openjdk-21-jdk-headless >/dev/null 2>&1 || apt-get install -y -qq openjdk-25-jdk-headless >/dev/null 2>&1 || true
   # Runtime libraries the headless emulator still links against (names vary by release).
   for p in libpulse0 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 libxdamage1 libxrandr2 \
            libgl1 libegl1 libdbus-1-3 libxkbfile1 libasound2t64 libasound2 libbsd0 libtinfo6; do
     apt-get install -y -qq "$p" >/dev/null 2>&1 || true
   done
 elif command -v dnf >/dev/null; then
-  dnf install -y -q curl unzip git python3 python3-pip java-17-openjdk-headless \
+  dnf install -y -q java-21-openjdk-devel >/dev/null 2>&1 || dnf install -y -q java-25-openjdk-devel >/dev/null 2>&1 || true
+  dnf install -y -q curl unzip git openssl \
     pulseaudio-libs nss libXcomposite libXcursor libXi libXtst libXdamage libXrandr \
     mesa-libGL mesa-libEGL dbus-libs libxkbfile alsa-lib >/dev/null || true
 else
   die "unsupported distro: need apt-get or dnf"
 fi
-command -v java >/dev/null || die "Java not installed"
+# The Java home of the first java found with version 21 or newer.
+java_home_21() {
+  local java major
+  for java in "$PREFIX/jdk/bin/java" /usr/lib/jvm/*/bin/java "$(command -v java || true)"; do
+    [[ -x $java ]] || continue
+    major=$("$java" -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p' | head -n 1)
+    if [[ -n $major && $major -ge 21 ]]; then dirname "$(dirname "$(readlink -f "$java")")"; return 0; fi
+  done
+  return 1
+}
+if ! JAVA_HOME=$(java_home_21); then
+  # Older distributions (Debian 12, RHEL 8...) have no Java 21 package: use Eclipse Temurin.
+  say "Downloading Java 21 (Eclipse Temurin)"
+  case "$(uname -m)" in x86_64) JARCH=x64;; *) JARCH=aarch64;; esac
+  mkdir -p "$PREFIX/jdk"
+  curl -fsSL "https://api.adoptium.net/v3/binary/latest/21/ga/linux/$JARCH/jdk/hotspot/normal/eclipse" \
+    | tar -xz -C "$PREFIX/jdk" --strip-components=1
+  JAVA_HOME=$(java_home_21) || die "could not install Java 21"
+fi
+export JAVA_HOME
+echo "Java: $JAVA_HOME"
 
 # ---------------------------------------------------------------- 2. KVM
 say "Checking hardware acceleration"
@@ -142,23 +167,34 @@ setini fastboot.forceColdBoot no
 
 # ---------------------------------------------------------------- 6. pouledroid itself
 say "Installing pouledroid"
-SRC_DIR=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
-if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" && -d "$SCRIPT_DIR/pouledroid" ]]; then
-  SRC_DIR="$SCRIPT_DIR"
-else
-  SRC_DIR=$PREFIX/src
-  if [[ -d $SRC_DIR/.git ]]; then git -C "$SRC_DIR" pull -q; else git clone -q --depth 1 "$REPO" "$SRC_DIR"; fi
+WORK=$(mktemp -d)
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/build.gradle.kts" && -d "$SCRIPT_DIR/src/main/kotlin/pouledroid" ]]; then
+  # Run from a clone: build that code.
+  (cd "$SCRIPT_DIR" && ./gradlew --quiet --no-daemon distZip)
+  cp "$SCRIPT_DIR/build/distributions/pouledroid.zip" "$WORK/pouledroid.zip"
+elif [[ $ZIP != http* ]]; then
+  cp "$ZIP" "$WORK/pouledroid.zip"
+elif ! curl -fsSL -o "$WORK/pouledroid.zip" "$ZIP"; then
+  # No release yet: build the latest code.
+  git clone -q --depth 1 "$REPO" "$WORK/src"
+  (cd "$WORK/src" && ./gradlew --quiet --no-daemon distZip)
+  cp "$WORK/src/build/distributions/pouledroid.zip" "$WORK/pouledroid.zip"
 fi
-[[ -d $VENV ]] || python3 -m venv "$VENV"
-"$VENV/bin/pip" install -q --upgrade pip
-"$VENV/bin/pip" install -q --upgrade "$SRC_DIR"
-ln -sf "$VENV/bin/pouledroid" /usr/local/bin/pouledroid
+unzip -q "$WORK/pouledroid.zip" -d "$WORK/dist"
+[[ -d $APP ]] && mv "$APP" "$WORK/previous-app"   # keep nothing stale from an older version
+mv "$WORK/dist/pouledroid" "$APP"
+cat > /usr/local/bin/pouledroid <<EOF
+#!/bin/sh
+JAVA_HOME="$JAVA_HOME" exec "$APP/bin/pouledroid" "\$@"
+EOF
+chmod 755 /usr/local/bin/pouledroid
+rm -rf "$WORK"
 
 # ---------------------------------------------------------------- 7. config
 if [[ ! -f $CONF ]]; then
   say "Writing $CONF"
-  TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+  TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
   [[ $MAX == auto ]] && MAX_TOML='"auto"' || MAX_TOML=$MAX
   cat > "$CONF" <<EOF
 # pouledroid configuration. Restart after changes: systemctl restart pouledroid
@@ -213,7 +249,7 @@ SNAP_DIR=$AVD_HOME/$AVD_NAME.avd/snapshots/pouledroid-clean
 if [[ ! -d $SNAP_DIR ]]; then
   say "Booting the AVD once to create the clean snapshot (can take 2-10 min)"
   systemctl stop pouledroid 2>/dev/null || true
-  runuser -u "$SVC_USER" -- env HOME="$STATE" "$VENV/bin/pouledroid" -c "$CONF" prepare \
+  runuser -u "$SVC_USER" -- env HOME="$STATE" /usr/local/bin/pouledroid -c "$CONF" prepare \
     || die "snapshot creation failed; see $STATE/logs/emulator-5554.log"
 fi
 
@@ -231,7 +267,8 @@ User=$SVC_USER
 Group=$SVC_USER
 SupplementaryGroups=kvm
 Environment=HOME=$STATE
-ExecStart=$VENV/bin/pouledroid -c $CONF serve
+Environment=JAVA_HOME=$JAVA_HOME
+ExecStart=$APP/bin/pouledroid -c $CONF serve
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
@@ -248,12 +285,12 @@ fi
 
 # ---------------------------------------------------------------- done
 say "Done"
-runuser -u "$SVC_USER" -- "$VENV/bin/pouledroid" -c "$CONF" doctor || true
+runuser -u "$SVC_USER" -- /usr/local/bin/pouledroid -c "$CONF" doctor || true
 HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 echo
 echo "Connect your AI client (from the machine where it runs):"
 echo
-"$VENV/bin/pouledroid" -c "$CONF" client-config --host "${HOST_IP:-$(hostname)}"
+/usr/local/bin/pouledroid -c "$CONF" client-config --host "${HOST_IP:-$(hostname)}"
 echo
 echo "Status: pouledroid status    Logs: journalctl -u pouledroid -f    Config: $CONF"
 echo "Traffic is plain HTTP: keep the port on a private network/VPN, or put it behind a TLS reverse proxy."

@@ -29,8 +29,14 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }
 
+// Runs on Java 21 or newer, and builds with any JDK from 21 on.
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
 kotlin {
-    jvmToolchain(21)
+    compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21) }
 }
 
 application {
@@ -44,6 +50,10 @@ tasks.test {
     useJUnitPlatform()
     testLogging { events("failed"); exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
 }
+
+// The release zip is always named pouledroid.zip, so installers can fetch "the latest one".
+tasks.distZip { archiveFileName.set("pouledroid.zip") }
+tasks.distTar { enabled = false }
 
 // Bake the version into the jar so `pouledroid --version` can print it.
 tasks.processResources {

@@ -4,6 +4,8 @@
 
 ## Quick start: on your own machine
 
+pouledroid needs Java 21 or newer. If you have Android Studio, its bundled runtime is found and used automatically.
+
 macOS, with Homebrew:
 
 ```bash
@@ -125,7 +127,7 @@ sudo ./install.sh --api 34 --variant google_apis --memory 2048 --max auto --warm
 | `--ksm` | off | Enable KSM memory deduplication |
 | `--no-service` | | Do not install the systemd unit |
 
-The installer can be run again safely. It installs Java, the Android SDK (cmdline-tools, emulator, platform-tools, system image) under `/opt/pouledroid`, creates the AVD under `/var/lib/pouledroid/avd`, cold-boots it once to save the `pouledroid-clean` snapshot (animations off, lock screen disabled, screen always on), writes `/etc/pouledroid/config.toml` with a random token, and starts the `pouledroid` systemd service under a dedicated `pouledroid` user.
+The installer can be run again safely. It installs Java 21, pouledroid itself, the Android SDK (cmdline-tools, emulator, platform-tools, system image) under `/opt/pouledroid`, creates the AVD under `/var/lib/pouledroid/avd`, cold-boots it once to save the `pouledroid-clean` snapshot (animations off, lock screen disabled, screen always on), writes `/etc/pouledroid/config.toml` with a random token, and starts the `pouledroid` systemd service under a dedicated `pouledroid` user.
 
 ## Journeys: record once, replay without AI
 
@@ -179,7 +181,7 @@ Replays use UI Automator through adb, so they work on any APK, without the app's
 | Tool | Purpose |
 |---|---|
 | `acquire_device(label, wait_seconds)` | Lease a device; returns `lease_id`, serial, screen size, Android SDK level |
-| `release_device(lease_id, reset=True)` | Return the device to the pool (reset to the clean snapshot) |
+| `release_device(lease_id, reset=true)` | Return the device to the pool (reset to the clean snapshot) |
 | `renew_lease(lease_id)` | Keep a lease alive during a long pause |
 | `pool_status()` | Capacity, devices, holders, queue length |
 | `screenshot(lease_id, max_side)` | JPEG screenshot, downscaled to limit tokens |
@@ -230,19 +232,25 @@ HTTP endpoints: `/mcp` (MCP Streamable HTTP), `/status` (JSON, needs the token),
 
 ## Releasing
 
-1. Bump `version` in `pyproject.toml` and `pouledroid/__init__.py`, then merge to `main`.
-2. Push a tag: `git tag v0.2.0 && git push origin v0.2.0`.
+1. Bump `version` in `gradle.properties`, then merge to `main`.
+2. Push a tag: `git tag v0.3.0 && git push origin v0.3.0`.
 
-`.github/workflows/release.yml` creates the GitHub release and points `Formula/pouledroid.rb` at the tag's tarball (URL and sha256, committed to `main`). From then on, `brew install` / `brew upgrade` get that version. Until the first tag exists, install with `brew install --HEAD pouledroid`.
+`.github/workflows/release.yml` runs the tests, builds `pouledroid.zip`, creates the GitHub release with it (the installers download `releases/latest/download/pouledroid.zip`), and points `Formula/pouledroid.rb` at the release zip (URL and sha256, committed to `main`). From then on, `brew install` / `brew upgrade` get that version. Until the first tag exists, install with `brew install --HEAD pouledroid`; the installers build from source when there is no release.
 
 ## Development
 
+pouledroid is written in Kotlin, with [Ktor](https://ktor.io) and the official [MCP Kotlin SDK](https://github.com/modelcontextprotocol/kotlin-sdk). You need JDK 21 or newer (Android Studio's bundled runtime works: `export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"`). Gradle comes with the wrapper.
+
 ```bash
-python -m venv .venv && . .venv/bin/activate
-pip install -e '.[test]'
-pytest
+./gradlew test          # all tests
+./gradlew installDist   # build/install/pouledroid/bin/pouledroid
+./gradlew distZip       # build/distributions/pouledroid.zip, the release artifact
 ```
 
-The code is layered: `domain` → `android` adapters → `pool` / `journeys` / `sessions` → `server` and `cli`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the layers, the SOLID mapping, and where to add a step type, a tool or a command. `tests/test_architecture.py` enforces the dependency rules.
+Opening the folder in IntelliJ IDEA or Android Studio works as is.
 
-The tests need no Android SDK and no KVM. Unit tests use fakes for the device and the emulator backend. They cover leasing, queueing, expiry, the warm pool, crash handling, port conflicts, local setup, journeys (recording, replay, test plans) and the MCP server over HTTP with auth. `tests/test_e2e_fake_sdk.py` replaces `emulator`, `adb` and `avdmanager` with small scripts, then runs the real `pouledroid local` setup, server process and MCP tools from start to finish. CI runs everything on Linux, macOS and Windows.
+The code is layered: `domain` → `android` adapters → `pool` / `journeys` / sessions → `server` and `cli`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the layers, the SOLID mapping, and where to add a step type, a tool or a command. `ArchitectureTest` enforces the dependency rules.
+
+The tests need no Android SDK and no KVM. Unit tests use fakes for the device and the emulator backend. They cover leasing, queueing, expiry, the warm pool, crash handling, port conflicts, local setup, journeys (recording, replay, test plans) and the MCP server over HTTP with auth. `EndToEndTest` replaces `emulator`, `adb` and `avdmanager` with small scripts, then runs the real `pouledroid local` setup, server process and MCP tools from start to finish (macOS and Linux). CI runs everything on Linux, macOS and Windows, then installs the built zip with the installers and with Homebrew.
+
+The idle server uses about 140 MB of RAM (JVM capped at `-Xmx256m`); each emulator uses 2–3 GB.

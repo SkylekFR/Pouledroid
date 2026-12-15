@@ -3,25 +3,29 @@
 #   brew tap skylekfr/pouledroid https://github.com/SkylekFR/Pouledroid
 #   brew install pouledroid
 #
-# `url` and `sha256` are rewritten by .github/workflows/release.yml when a v* tag is pushed.
+# A release installs the prebuilt pouledroid.zip (plain JVM jars, the same on every OS); `url` and
+# `sha256` are rewritten by .github/workflows/release.yml when a v* tag is pushed.
+# `brew install --HEAD pouledroid` builds main from source with the Gradle wrapper instead.
 class Pouledroid < Formula
   desc "Shared pool of Android emulators for AI agents, over MCP"
   homepage "https://github.com/SkylekFR/Pouledroid"
-  url "https://github.com/SkylekFR/Pouledroid/archive/refs/tags/v0.2.0.tar.gz"
+  url "https://github.com/SkylekFR/Pouledroid/releases/download/v0.3.0/pouledroid-0.3.0.zip"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
   head "https://github.com/SkylekFR/Pouledroid.git", branch: "main"
 
-  depends_on "python@3.12"
+  depends_on "openjdk@21"
 
   def install
-    python = formula_opt_bin("python@3.12")/"python3.12"
-    system python, "-m", "venv", libexec
-    # Dependencies (mcp, pydantic, pillow, ...) are installed from PyPI wheels. That is fine for
-    # a tap; homebrew-core would require every dependency vendored as a source resource.
-    system libexec/"bin/python", "-m", "pip", "install", "--no-cache-dir", "--upgrade", "pip"
-    system libexec/"bin/python", "-m", "pip", "install", "--no-cache-dir", buildpath
-    bin.install_symlink libexec/"bin/pouledroid"
+    if build.head?
+      ENV["JAVA_HOME"] = Language::Java.java_home("21")
+      system "./gradlew", "installDist", "--no-daemon"
+      libexec.install Dir["build/install/pouledroid/*"]
+    else
+      libexec.install "bin", "lib"
+    end
+    rm libexec/"bin/pouledroid.bat"
+    (bin/"pouledroid").write_env_script libexec/"bin/pouledroid", Language::Java.overridable_java_home_env("21")
   end
 
   def caveats
