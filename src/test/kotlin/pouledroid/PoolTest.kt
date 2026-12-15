@@ -391,6 +391,86 @@ class PoolHandoverTest {
         pool.close()
     }
 
+    /** A journey that runs until it is cancelled, then takes a moment to stop; [stopped] is set once it is over. */
+    private fun kotlinx.coroutines.CoroutineScope.longJourney(lease: pouledroid.pool.Lease, stopped: java.util.concurrent.atomic.AtomicBoolean) =
+        async {
+            runCatching {
+                lease.keepAlive {
+                    try {
+                        delay(10_000)
+                    } finally {
+                        withContext(NonCancellable) { delay(200) }
+                        stopped.set(true)
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `a crash stops the holder's operations before the port is used again`() = runBlocking<Unit> {
+        val (pool, backend) = makePool()
+        val lease = pool.acquire("a")
+        val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+        val journey = longJourney(lease, stopped)
+        delay(50)
+        backend.kill(lease.port)
+        assertContains(assertFailsWith<LeaseException> { pool.get(lease.id) }.message!!, "crashed")
+        val next = pool.acquire("b", waitSeconds = 5.0)
+        assertTrue(stopped.get(), "a new emulator booted on the port while the old journey still ran")
+        assertEquals(lease.serial, next.serial) // the same port and serial: why the wait matters
+        assertEquals(2, backend.booted)
+        assertTrue(withTimeout(2000) { journey.await() }.exceptionOrNull() is LeaseException)
+        pool.close()
+    }
+
+    @Test
+    fun `a crash found by the reaper also waits for the holder's operations`() = runBlocking<Unit> {
+        val (pool, backend) = makePool()
+        val lease = pool.acquire("a")
+        val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+        val journey = longJourney(lease, stopped)
+        delay(50)
+        backend.kill(lease.port)
+        val elapsed = measureTime { pool.reapOnce() }
+        assertTrue(elapsed.inWholeMilliseconds < 150, "the reaper waited for the journey ($elapsed)")
+        assertEquals("stopping", pool.status().emulators.single().state)
+        pool.acquire("b", waitSeconds = 5.0)
+        assertTrue(stopped.get(), "a new emulator booted on the port while the old journey still ran")
+        assertTrue(withTimeout(2000) { journey.await() }.exceptionOrNull() is LeaseException)
+        pool.close()
+    }
+
+    @Test
+    fun `a crash seen from inside one of the lease's own operations does not wait for itself`() = runBlocking<Unit> {
+        val (pool, backend) = makePool()
+        for (detect in listOf<suspend (pouledroid.pool.Lease) -> Unit>({ pool.get(it.id) }, { pool.reapOnce() })) {
+            val lease = pool.acquire("a", waitSeconds = 5.0)
+            val result = withTimeout(2000) {
+                runCatching {
+                    lease.keepAlive {
+                        backend.kill(lease.port)
+                        runCatching { detect(lease) }
+                        delay(10_000) // cancelled by the crash handling
+                    }
+                }
+            }
+            assertTrue(result.exceptionOrNull() is LeaseException, "$result")
+        }
+        pool.close()
+    }
+
+    @Test
+    fun `a failed reset before use is reported, not waited on`() = runBlocking<Unit> {
+        val (pool, backend) = makePool(backend = FakeBackend(failReset = true))
+        pool.release(pool.acquire("a").id, reset = false)
+        val error = withTimeout(2000) { runCatching { pool.acquire("b", clean = true) } }.exceptionOrNull()
+        assertTrue(error is pouledroid.domain.PoolException, "$error")
+        assertContains(error.message!!, "could not reset")
+        assertEquals(1, backend.stopped)
+        assertEquals(emptyList(), pool.status().emulators)
+        pool.close()
+    }
+
     @Test
     fun `an operation started on a released lease fails`() = runBlocking<Unit> {
         val (pool, _) = makePool()

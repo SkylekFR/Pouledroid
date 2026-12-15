@@ -2,6 +2,7 @@ package pouledroid
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import pouledroid.domain.Device
 import pouledroid.domain.JourneyException
@@ -115,14 +116,17 @@ class ApkInstaller(workDir: Path? = null) {
                 }
                 Files.write(it, bytes)
             }
-            is ApkSource.Url -> apk.also { download(source.url, it) }
+            // Interruptible: when the caller is cancelled (a released lease, a step timeout), the
+            // thread is interrupted, which stops a blocked HttpClient.send or body read at once.
+            is ApkSource.Url -> apk.also { runInterruptible { download(source.url, it) } }
         }
     }
 
     /**
      * Downloads an APK. Network failures are step failures (a journey's `install` step then
      * reports FAIL like any other step). The whole download, body included, has a deadline:
-     * a server that stalls after its headers cannot hang a test plan.
+     * a server that stalls after its headers cannot hang a test plan. An interrupt (see
+     * [materialize]) is passed on as an [InterruptedException], not as a step failure.
      */
     private fun download(url: String, destination: Path) {
         val client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
@@ -144,6 +148,7 @@ class ApkInstaller(workDir: Path? = null) {
                 try {
                     copyLimited(input, destination)
                 } catch (e: IOException) {
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException("download of $url was cancelled")
                     if (System.nanoTime() >= deadline) {
                         throw StepFailedException("download of $url took longer than ${DOWNLOAD_DEADLINE.toMinutes()} minutes")
                     }
@@ -153,10 +158,9 @@ class ApkInstaller(workDir: Path? = null) {
                 }
             }
         } catch (e: IOException) {
+            // The body stream turns an interrupt into an IOException, keeping the interrupt flag.
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("download of $url was cancelled")
             throw StepFailedException("download of $url failed: ${e.javaClass.simpleName}: ${e.message}")
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw StepFailedException("download of $url was interrupted")
         }
     }
 }
