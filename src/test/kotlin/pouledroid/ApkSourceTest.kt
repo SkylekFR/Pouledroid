@@ -1,12 +1,22 @@
 package pouledroid
 
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import pouledroid.cli.localConfigPath
+import java.net.InetSocketAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import pouledroid.domain.JourneyException
 import kotlin.io.path.Path
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+import kotlin.time.measureTime
 
 class ApkSourceTest {
     @Test
@@ -29,6 +39,37 @@ class ApkSourceTest {
         assertEquals("https://host/pouledroid/apks", apkUploadUrl("https://host/pouledroid/mcp"))
         assertEquals("https://host/pouledroid/apks", apkUploadUrl("https://host/pouledroid/mcp/"))
         assertEquals("http://127.0.0.1:8765/apks", apkUploadUrl("http://127.0.0.1:8765/mcp"))
+    }
+
+    @Test
+    fun `a cancelled download stops at once, even when the server stalls`() = runBlocking<Unit> {
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            executor = java.util.concurrent.Executors.newCachedThreadPool()
+            // Stalls before its headers...
+            createContext("/headers") { release.await(30, TimeUnit.SECONDS); it.close() }
+            // ...or in the middle of the body.
+            createContext("/body") { exchange ->
+                exchange.sendResponseHeaders(200, 10_000_000)
+                exchange.responseBody.write(ByteArray(1000))
+                exchange.responseBody.flush()
+                release.await(30, TimeUnit.SECONDS)
+                exchange.close()
+            }
+            start()
+        }
+        try {
+            for (path in listOf("/headers", "/body")) {
+                val url = "http://127.0.0.1:${server.address.port}$path"
+                val download = launch { ApkInstaller().withLocalCopy(ApkSource.Url(url)) { } }
+                delay(300)
+                val elapsed = measureTime { withTimeout(5000) { download.cancel(); download.join() } }
+                assertTrue(elapsed.inWholeMilliseconds < 2000, "$path: took $elapsed to stop")
+            }
+        } finally {
+            release.countDown()
+            server.stop(0)
+        }
     }
 
     @Test

@@ -349,6 +349,23 @@ class LocalSetupTest {
     }
 
     @Test
+    fun `in a container, available RAM is what is left of its limit`() {
+        val gib = 1024L * 1024 * 1024
+        // 8 GiB limit, 6 GiB used of which 1 GiB is reclaimable page cache: 3 GiB left.
+        val stat = "anon ${5 * gib}\ninactive_file $gib\nactive_file 0\n"
+        assertEquals(3072, Platform.cgroupRemainingMb("${8 * gib}\n", "${6 * gib}\n", stat, "inactive_file"))
+        assertEquals(null, Platform.cgroupRemainingMb("max\n", "${6 * gib}\n", stat, "inactive_file"), "no limit")
+        assertEquals(null, Platform.cgroupRemainingMb("9223372036854771712\n", "1\n", "", "total_inactive_file"), "v1 without a limit")
+
+        val root = createTempDirectory("cgroup")
+        (root / "memory.max").writeText("${8 * gib}\n")
+        (root / "memory.current").writeText("${6 * gib}\n")
+        (root / "memory.stat").writeText(stat)
+        assertEquals(3072, Platform.cgroupRemainingMb(root.toFile()))
+        assertEquals(null, Platform.cgroupRemainingMb(createTempDirectory("no-cgroup").toFile()))
+    }
+
+    @Test
     fun `available RAM is read from meminfo and vm_stat`() {
         val meminfo = "MemTotal:       32768000 kB\nMemFree:         1024000 kB\nMemAvailable:    9318400 kB\n"
         assertEquals(9100, Platform.memAvailableMb(meminfo))

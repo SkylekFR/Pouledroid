@@ -83,7 +83,17 @@ class TestPlanRunner(
         waitSeconds: Double = 600.0,
     ): PlanResult {
         if (names.isEmpty()) throw JourneyException("give at least one journey name")
-        val journeys = names.map { store.get(it) } // fail fast on unknown names
+        // An unknown name is a mistake in the request: fail fast, with the list of known journeys.
+        names.firstOrNull { !store.exists(it) }?.let { store.get(it) } // throws "no journey named ..."
+        // A saved journey that does not load (a malformed YAML file) is one failed entry of the
+        // plan: the valid journeys still run, and the report (JUnit for CI) is still written.
+        val journeys = names.map { name ->
+            try {
+                Result.success(store.get(name))
+            } catch (e: JourneyException) {
+                Result.failure(e)
+            }
+        }
         val slots = Semaphore(if (parallel > 0) parallel else devices.capacity)
         val serials = ConcurrentHashMap.newKeySet<String>()
         val start = System.nanoTime()
@@ -109,7 +119,16 @@ class TestPlanRunner(
             }
         }
 
-        suspend fun runAll(apk: ApkSource?) = coroutineScope { journeys.map { async { runOne(it, apk) } }.awaitAll() }
+        suspend fun runAll(apk: ApkSource?) = coroutineScope {
+            names.zip(journeys).map { (name, journey) ->
+                async {
+                    journey.fold(
+                        onSuccess = { runOne(it, apk) },
+                        onFailure = { PlanEntry(name, error = it.message ?: "$it") },
+                    )
+                }
+            }.awaitAll()
+        }
 
         // The APK is downloaded or decoded once for the whole plan, then installed from that file
         // on every device; the file is kept until the last journey is over.

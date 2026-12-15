@@ -332,8 +332,14 @@ class JourneyToolsTest {
                 assertContains(listing, "typo: BROKEN")
             }
             PouledroidClient.connect("${server.url}/mcp").use { assertEquals(listOf("login", "typo"), it.journeyNames()) }
-            val run = arrayOf("--config", (tmp / "none.toml").toString(), "run", "--server", "${server.url}/mcp")
-            assertEquals(2, captureOutput { runCli(run) }.first, "a CI run of every journey must not pass")
+            val junit = tmp / "broken.xml"
+            val run = arrayOf("--config", (tmp / "none.toml").toString(), "run", "--server", "${server.url}/mcp", "--junit", junit.toString())
+            val (code, out) = captureOutput { runCli(run) }
+            assertEquals(1, code, "a CI run of every journey must not pass: $out")
+            assertContains(out, "PASS login") // the valid journey still ran...
+            assertContains(out, "typo") // ...and the broken one is a failure in the report
+            val suite = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(junit.toFile()).documentElement
+            assertEquals("2", suite.getAttribute("tests"))
         }
     }
 
@@ -428,6 +434,23 @@ class JourneyToolsTest {
 
             val wrongToken = base.dropLast(1).toTypedArray() + arrayOf("wrong", "login")
             assertNotEquals(0, captureOutput { runCli(wrongToken) }.first)
+        }
+    }
+
+    @Test
+    fun `a saved journey that does not load fails alone in a test plan`() = runBlocking<Unit> {
+        val store = YamlJourneyStore(config.journeysPath)
+        store.save(Journey.fromYaml(LOGIN))
+        (config.journeysPath / "mangled.yaml").toFile().writeText("name: mangled\nsteps: [\n") // hand-edited, broken
+        TestServer(config.copy(maxEmulators = "1"), fakeDevices()).use { server ->
+            val plan = server.app.plans.run(listOf("login", "mangled"))
+            assertEquals(listOf("login", "mangled"), plan.entries.map { it.journey })
+            assertTrue(plan.entries[0].ok, plan.text())
+            assertFalse(plan.entries[1].ok)
+            assertContains(plan.entries[1].error, "is invalid")
+            assertContains(plan.text(), "1/2 passed")
+            // An unknown name is still refused up front.
+            assertFailsWith<JourneyException> { server.app.plans.run(listOf("login", "nope")) }
         }
     }
 }

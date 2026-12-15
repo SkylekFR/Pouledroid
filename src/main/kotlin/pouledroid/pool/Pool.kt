@@ -150,6 +150,8 @@ private class Slot(val port: Int, var state: SlotState, var warm: Boolean = fals
     var leasesServed = 0
     /** Given back without a reset (`release_device(reset=false)`): the next agent sees the old state. */
     var dirty = false
+    /** While STOPPING: the lease it had, whose operations must be over before the port is reused. */
+    var endedLease: Lease? = null
 }
 
 @Serializable
@@ -425,17 +427,27 @@ class Pool(
             "unknown or expired lease '$leaseId'. Leases expire after ${config.leaseTtlSeconds}s " +
                 "without a tool call; call acquire_device again.",
         )
-        val slot = slots[lease.port]
-        if (slot == null || slot.lease !== lease || !backend.isAlive(lease.instance)) {
-            // Only forget what we looked at: the port may already hold a replacement emulator.
-            lease.end()
-            if (leases.remove(leaseId, lease)) leaseEnded(leaseId)
-            if (slot != null && slot.lease === lease) slots.remove(lease.port, slot)
-            signalChange() // capacity freed: wake waiting agents
+        if (slots[lease.port]?.lease !== lease || !backend.isAlive(lease.instance)) {
+            scope.launch { dropCrashed(lease) }
             throw LeaseException("the emulator behind this lease crashed; call acquire_device again.")
         }
         if (!lease.renew()) throw LeaseException("lease '$leaseId' expired; call acquire_device again.")
         return lease
+    }
+
+    /**
+     * Takes back a lease whose emulator crashed, and stops the emulator; runs in [scope]. Checked
+     * again under [lock], because the lease may have been released (and its slot leased again)
+     * since [get] looked. The slot keeps its port until the lease's operations are over.
+     */
+    private suspend fun dropCrashed(lease: Lease) {
+        val claimed = lock.withLock {
+            val slot = slots[lease.port]?.takeIf { it.lease === lease && it.state == SlotState.LEASED }
+            if (slot == null || backend.isAlive(lease.instance)) return // changed meanwhile
+            log.warning("emulator ${lease.serial} of ${lease.id} crashed")
+            slot.takeIf { claimForStop(it) }
+        }
+        claimed?.let { stopClaimed(it) }
     }
 
     /** The device behind a lease. */
@@ -568,9 +580,15 @@ class Pool(
         return published
     }
 
-    /** Stops a slot's emulator and frees the slot, ending its lease if it has one. */
+    /**
+     * Stops the emulator of a slot whose reset failed, and frees the slot. A reset before use
+     * ends its lease, but does not wait for the lease's operations: the only one is the
+     * [resetIfDirty] that waits for this very reset (the lease was not handed out yet).
+     */
     private suspend fun drop(slot: Slot) = cleanup {
-        val claimed = lock.withLock { claimForStop(slot) }
+        val claimed = lock.withLock {
+            claimForStop(slot).also { claimed -> if (claimed) slot.endedLease = null }
+        }
         if (claimed) stopClaimed(slot)
     }
 
@@ -586,14 +604,27 @@ class Pool(
             lease.end()
             if (leases.remove(lease.id, lease)) leaseEnded(lease.id)
         }
+        slot.endedLease = slot.lease
         slot.lease = null
         return true
     }
 
-    private suspend fun stopClaimed(slot: Slot) = cleanup {
-        slot.instance?.let { stopQuietly(it) }
-        lock.withLock { slots.remove(slot.port, slot) }
-        signalChange()
+    /**
+     * Stops the emulator of a slot claimed by [claimForStop], then frees its port. If the slot had
+     * a lease, its operations (a journey asleep in a wait, say) are cancelled and awaited first:
+     * otherwise one could wake up and drive the next emulator booted on the same port and serial.
+     * Never call it from one of those operations, which would wait for itself: callers run in [scope].
+     */
+    private suspend fun stopClaimed(slot: Slot) {
+        try {
+            slot.instance?.let { stopQuietly(it) }
+            slot.endedLease?.stopOperations() // cancellable: close() must not hang on a stuck operation
+        } finally {
+            cleanup {
+                lock.withLock { slots.remove(slot.port, slot) }
+                signalChange()
+            }
+        }
     }
 
     // ---- Warm pool
@@ -670,7 +701,9 @@ class Pool(
         }
         for (slot in dead) {
             log.warning("emulator on port ${slot.port} died")
-            stopClaimed(slot)
+            // In the background: it waits for the operations of the slot's lease, and one that is
+            // slow to stop must not hold up the reaper (nor can the reaper be one of them then).
+            scope.launch { stopClaimed(slot) }
         }
         for (slot in idleExtra) {
             log.info("stopping idle emulator on port ${slot.port} to free RAM")
