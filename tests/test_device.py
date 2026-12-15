@@ -2,7 +2,7 @@ import shlex
 
 import pytest
 
-from emupool import device
+from pouledroid import device
 
 from .fakes import UI_XML
 
@@ -38,7 +38,7 @@ async def test_screenshot_downscales_and_reports_scale():
 
     from PIL import Image
 
-    from emupool.adb import Result
+    from pouledroid.adb import Result
 
     buf = io.BytesIO()
     Image.new("RGB", (1080, 2400), "white").save(buf, format="PNG")

@@ -3,8 +3,8 @@ import time
 
 import pytest
 
-from emupool.config import Config
-from emupool.pool import LeaseError, Pool, PoolBusy, State
+from pouledroid.config import Config
+from pouledroid.pool import LeaseError, Pool, PoolBusy, State
 
 from .fakes import FakeBackend
 
@@ -130,4 +130,14 @@ async def test_many_agents_few_devices_no_double_lease():
     await asyncio.gather(*(agent(i) for i in range(20)))
     assert conflicts == []
     assert backend.booted == 3
+    await pool.close()
+
+
+async def test_skips_ports_used_by_other_emulators():
+    pool, backend = make_pool(capacity=2)
+    backend.foreign_ports = {5554, 5558}  # e.g. Android Studio emulators
+    (_, a), (_, b) = await asyncio.gather(pool.acquire("a"), pool.acquire("b"))
+    assert {a.port, b.port} == {5556, 5560}
+    with pytest.raises(PoolBusy):  # capacity still caps how many *we* run
+        await pool.acquire("c", wait_s=0.05)
     await pool.close()

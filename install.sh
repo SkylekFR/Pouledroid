@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# emupool installer: one command, from bare Linux server to a running MCP endpoint
+# pouledroid installer: one command, from bare Linux server to a running MCP endpoint
 # serving a pool of Android emulators.
 #
 #   curl -fsSL https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install.sh | sudo bash
@@ -16,12 +16,12 @@
 #   --bind ADDR        listen address                                  (default 0.0.0.0)
 #   --ksm              enable kernel same-page merging (RAM dedup between identical emulators)
 #   --no-service       install but do not create/start the systemd service
-#   --repo URL         git URL to fetch emupool from when not run inside a clone
+#   --repo URL         git URL to fetch pouledroid from when not run inside a clone
 set -euo pipefail
 
 API=34; VARIANT=google_apis; MEMORY=2048; MAX=auto; WARM=1; PORT=8765; BIND=0.0.0.0
 KSM=0; SERVICE=1
-REPO="${EMUPOOL_REPO:-https://github.com/SkylekFR/Pouledroid.git}"
+REPO="${POULEDROID_REPO:-https://github.com/SkylekFR/Pouledroid.git}"
 CMDLINE_TOOLS_VERSION="${CMDLINE_TOOLS_VERSION:-13114758}"
 
 while [[ $# -gt 0 ]]; do
@@ -41,15 +41,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-PREFIX=/opt/emupool
+PREFIX=/opt/pouledroid
 SDK=$PREFIX/android-sdk
 VENV=$PREFIX/venv
-STATE=/var/lib/emupool
+STATE=/var/lib/pouledroid
 AVD_HOME=$STATE/avd
-CONF_DIR=/etc/emupool
+CONF_DIR=/etc/pouledroid
 CONF=$CONF_DIR/config.toml
-SVC_USER=emupool
-AVD_NAME=emupool-base
+SVC_USER=pouledroid
+AVD_NAME=pouledroid-base
 
 say()  { printf '\n\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -140,11 +140,11 @@ setini hw.camera.front none
 setini disk.dataPartition.size 6G
 setini fastboot.forceColdBoot no
 
-# ---------------------------------------------------------------- 6. emupool itself
-say "Installing emupool"
+# ---------------------------------------------------------------- 6. pouledroid itself
+say "Installing pouledroid"
 SRC_DIR=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
-if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" && -d "$SCRIPT_DIR/emupool" ]]; then
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" && -d "$SCRIPT_DIR/pouledroid" ]]; then
   SRC_DIR="$SCRIPT_DIR"
 else
   SRC_DIR=$PREFIX/src
@@ -153,7 +153,7 @@ fi
 [[ -d $VENV ]] || python3 -m venv "$VENV"
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q --upgrade "$SRC_DIR"
-ln -sf "$VENV/bin/emupool" /usr/local/bin/emupool
+ln -sf "$VENV/bin/pouledroid" /usr/local/bin/pouledroid
 
 # ---------------------------------------------------------------- 7. config
 if [[ ! -f $CONF ]]; then
@@ -161,7 +161,7 @@ if [[ ! -f $CONF ]]; then
   TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
   [[ $MAX == auto ]] && MAX_TOML='"auto"' || MAX_TOML=$MAX
   cat > "$CONF" <<EOF
-# emupool configuration. Restart after changes: systemctl restart emupool
+# pouledroid configuration. Restart after changes: systemctl restart pouledroid
 host = "$BIND"
 port = $PORT
 token = "$TOKEN"
@@ -169,7 +169,7 @@ token = "$TOKEN"
 sdk_root = "$SDK"
 avd_home = "$AVD_HOME"
 avd_name = "$AVD_NAME"
-snapshot = "emupool-clean"
+snapshot = "pouledroid-clean"
 state_dir = "$STATE"
 
 max_emulators = $MAX_TOML   # "auto" sizes from RAM and CPU (max 16)
@@ -196,33 +196,33 @@ if [[ $KSM == 1 && -w /sys/kernel/mm/ksm/run ]]; then
   say "Enabling KSM (memory deduplication)"
   echo 1 > /sys/kernel/mm/ksm/run
   echo 1000 > /sys/kernel/mm/ksm/pages_to_scan 2>/dev/null || true
-  cat > /etc/systemd/system/emupool-ksm.service <<EOF
+  cat > /etc/systemd/system/pouledroid-ksm.service <<EOF
 [Unit]
-Description=Enable KSM for emupool
+Description=Enable KSM for pouledroid
 [Service]
 Type=oneshot
 ExecStart=/bin/sh -c 'echo 1 > /sys/kernel/mm/ksm/run; echo 1000 > /sys/kernel/mm/ksm/pages_to_scan'
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload && systemctl enable -q emupool-ksm.service
+  systemctl daemon-reload && systemctl enable -q pouledroid-ksm.service
 fi
 
 # ---------------------------------------------------------------- 9. snapshot
-SNAP_DIR=$AVD_HOME/$AVD_NAME.avd/snapshots/emupool-clean
+SNAP_DIR=$AVD_HOME/$AVD_NAME.avd/snapshots/pouledroid-clean
 if [[ ! -d $SNAP_DIR ]]; then
   say "Booting the AVD once to create the clean snapshot (can take 2-10 min)"
-  systemctl stop emupool 2>/dev/null || true
-  runuser -u "$SVC_USER" -- env HOME="$STATE" "$VENV/bin/emupool" -c "$CONF" prepare \
+  systemctl stop pouledroid 2>/dev/null || true
+  runuser -u "$SVC_USER" -- env HOME="$STATE" "$VENV/bin/pouledroid" -c "$CONF" prepare \
     || die "snapshot creation failed; see $STATE/logs/emulator-5554.log"
 fi
 
 # ---------------------------------------------------------------- 10. service
 if [[ $SERVICE == 1 ]]; then
   say "Installing systemd service"
-  cat > /etc/systemd/system/emupool.service <<EOF
+  cat > /etc/systemd/system/pouledroid.service <<EOF
 [Unit]
-Description=emupool - Android emulator pool over MCP
+Description=pouledroid - Android emulator pool over MCP
 After=network-online.target
 Wants=network-online.target
 
@@ -231,7 +231,7 @@ User=$SVC_USER
 Group=$SVC_USER
 SupplementaryGroups=kvm
 Environment=HOME=$STATE
-ExecStart=$VENV/bin/emupool -c $CONF serve
+ExecStart=$VENV/bin/pouledroid -c $CONF serve
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
@@ -242,18 +242,18 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable -q emupool
-  systemctl restart emupool
+  systemctl enable -q pouledroid
+  systemctl restart pouledroid
 fi
 
 # ---------------------------------------------------------------- done
 say "Done"
-runuser -u "$SVC_USER" -- "$VENV/bin/emupool" -c "$CONF" doctor || true
+runuser -u "$SVC_USER" -- "$VENV/bin/pouledroid" -c "$CONF" doctor || true
 HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 echo
 echo "Connect your AI client (from the machine where it runs):"
 echo
-"$VENV/bin/emupool" -c "$CONF" client-config --host "${HOST_IP:-$(hostname)}"
+"$VENV/bin/pouledroid" -c "$CONF" client-config --host "${HOST_IP:-$(hostname)}"
 echo
-echo "Status: emupool status    Logs: journalctl -u emupool -f    Config: $CONF"
+echo "Status: pouledroid status    Logs: journalctl -u pouledroid -f    Config: $CONF"
 echo "Traffic is plain HTTP: keep the port on a private network/VPN, or put it behind a TLS reverse proxy."

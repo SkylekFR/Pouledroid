@@ -19,9 +19,9 @@ import time
 from dataclasses import dataclass, field
 
 from .backend import Backend, Instance
-from .config import Config
+from .config import ADB_AUTODISCOVER_MAX, Config
 
-log = logging.getLogger("emupool.pool")
+log = logging.getLogger("pouledroid.pool")
 
 
 class PoolError(RuntimeError):
@@ -84,11 +84,16 @@ class Pool:
 
     # ------------------------------------------------------------------ util
     def _ports(self) -> list[int]:
-        return [self.cfg.base_port + 2 * i for i in range(self.capacity)]
+        # Scan the whole adb-discoverable range: some ports may be held by emulators we don't
+        # own (Android Studio's), and `capacity` limits how many we run, not which ports.
+        return [self.cfg.base_port + 2 * i for i in range(ADB_AUTODISCOVER_MAX)
+                if self.cfg.base_port + 2 * i <= 5584]
 
     def _free_port(self) -> int | None:
+        if len(self._slots) >= self.capacity:
+            return None
         for p in self._ports():
-            if p not in self._slots:
+            if p not in self._slots and self.backend.port_free(p):
                 return p
         return None
 

@@ -18,10 +18,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from . import platforms
 from .adb import Adb, AdbError, run
-from .config import Config
+from .config import ADB_AUTODISCOVER_MAX, Config
 
-log = logging.getLogger("emupool.backend")
+log = logging.getLogger("pouledroid.backend")
 
 # Settings applied after every boot / reset: faster and more deterministic UI for agents.
 POST_BOOT_SHELL = (
@@ -50,6 +51,7 @@ class Backend(Protocol):
     async def stop(self, inst: Instance) -> None: ...
     def alive(self, inst: Instance) -> bool: ...
     def adb(self, inst: Instance) -> Adb: ...
+    def port_free(self, port: int) -> bool: ...
 
 
 class EmulatorBackend:
@@ -83,7 +85,7 @@ class EmulatorBackend:
         log.info("starting emulator: %s", " ".join(cmd))
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=logf, stderr=asyncio.subprocess.STDOUT,
-            stdin=asyncio.subprocess.DEVNULL, env=self.env, start_new_session=True,
+            stdin=asyncio.subprocess.DEVNULL, env=self.env, **platforms.new_process_group_kwargs(),
         )
         logf.close()
         return Instance(port=port, serial=f"emulator-{port}", proc=proc)
@@ -137,17 +139,28 @@ class EmulatorBackend:
             await asyncio.wait_for(inst.proc.wait(), 20)
         except asyncio.TimeoutError:
             log.warning("emulator %s did not exit, killing", inst.serial)
-            try:
-                os.killpg(inst.proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await inst.proc.wait()
+            await _kill_tree(inst.proc)
+
+    def port_free(self, port: int) -> bool:
+        """Skip console/adb port pairs taken by emulators we don't own (e.g. Android Studio's)."""
+        return not (platforms.port_in_use(port) or platforms.port_in_use(port + 1))
+
+    async def accel_check(self) -> tuple[bool, str]:
+        """Ask the emulator whether hardware acceleration (KVM / HVF / WHPX / AEHD) works."""
+        try:
+            r = await run([self.cfg.emulator_bin, "-accel-check"], timeout=60, env=self.env)
+        except (OSError, AdbError) as e:
+            return False, str(e)
+        return r.rc == 0, (r.text + r.err.decode(errors="replace")).strip()
 
     # ---- one-off preparation of the shared clean snapshot ------------------
 
     async def prepare_snapshot(self) -> None:
         """Cold-boot the AVD writable, tune it, save the clean snapshot."""
-        port = self.cfg.base_port
+        ports = [self.cfg.base_port + 2 * i for i in range(ADB_AUTODISCOVER_MAX)]
+        port = next((p for p in ports if self.port_free(p)), None)
+        if port is None:
+            raise AdbError("no free emulator port between 5554 and 5584")
         await run([self.cfg.adb_bin, "start-server"], env=self.env)
         inst = await self.start_process(port, read_only=False, snapshot=None)
         # A cold boot can be slow on first run.
@@ -164,3 +177,17 @@ class EmulatorBackend:
             log.info("saved snapshot %s", self.cfg.snapshot)
         finally:
             await self.stop(inst)
+
+
+async def _kill_tree(proc: asyncio.subprocess.Process) -> None:
+    try:
+        if platforms.IS_WINDOWS:
+            await run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], timeout=30)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError, AdbError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.wait()

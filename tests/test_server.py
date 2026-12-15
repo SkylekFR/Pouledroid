@@ -11,9 +11,9 @@ import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from emupool.config import Config
-from emupool.pool import Pool
-from emupool.server import build_app
+from pouledroid.config import Config
+from pouledroid.pool import Pool
+from pouledroid.server import build_app
 
 from .fakes import FakeBackend
 
@@ -34,7 +34,7 @@ async def server():
     cfg = Config(host="127.0.0.1", port=port, token=TOKEN, max_emulators=2, min_warm=0)
     backend = FakeBackend()
     pool = Pool(cfg, backend, reaper_interval=3600)
-    srv = uvicorn.Server(uvicorn.Config(build_app(cfg, pool), host="127.0.0.1", port=port,
+    srv = uvicorn.Server(uvicorn.Config(build_app(cfg, pool, manage_pool=False), host="127.0.0.1", port=port,
                                         log_level="warning", lifespan="on"))
     task = asyncio.create_task(srv.serve())
     while not srv.started:

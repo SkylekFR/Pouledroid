@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 import hmac
 import json
@@ -27,12 +28,12 @@ from .backend import Backend
 from .config import Config
 from .pool import Pool, PoolError
 
-log = logging.getLogger("emupool.server")
+log = logging.getLogger("pouledroid.server")
 
 MAX_APK_BYTES = 512 * 1024 * 1024
 
 INSTRUCTIONS = """\
-emupool gives you a dedicated Android emulator out of a shared pool.
+pouledroid gives you a dedicated Android emulator out of a shared pool.
 
 Workflow:
 1. acquire_device -> returns a lease_id. The device is yours alone until you release it.
@@ -62,7 +63,7 @@ def _tool_errors(fn):
 
 
 def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
-    mcp = MCPServer(name="emupool", instructions=INSTRUCTIONS, version="0.1.0")
+    mcp = MCPServer(name="pouledroid", instructions=INSTRUCTIONS, version="0.1.0")
     backend: Backend = pool.backend
 
     def tool(fn):
@@ -214,7 +215,7 @@ def build_mcp(cfg: Config, pool: Pool) -> MCPServer:
     @tool
     async def install_apk(lease_id: str, server_path: str | None = None, url: str | None = None,
                           base64_data: str | None = None, grant_permissions: bool = True) -> str:
-        """Install an APK from exactly one source: server_path (file on the emupool server, e.g. a
+        """Install an APK from exactly one source: server_path (file on the pouledroid server, e.g. a
         shared build directory), url (http/https download), or base64_data (the APK bytes)."""
         if sum(v is not None for v in (server_path, url, base64_data)) != 1:
             raise ValueError("give exactly one of server_path, url, base64_data")
@@ -342,7 +343,10 @@ class BearerAuth:
         return await self.app(scope, receive, send)
 
 
-def build_app(cfg: Config, pool: Pool):
+def build_app(cfg: Config, pool: Pool, manage_pool: bool = True):
+    """The ASGI app. With manage_pool, the pool starts and stops with the app's lifespan:
+    uvicorn re-raises SIGTERM/SIGINT after its own shutdown, so cleanup placed after
+    `server.serve()` would never run."""
     mcp = build_mcp(cfg, pool)
     # Behind a bearer token on a remote server: Host-header checks would only get in the way
     # of reaching it by IP or DNS name, so disable them when bound to a public interface.
@@ -353,6 +357,21 @@ def build_app(cfg: Config, pool: Pool):
         host=cfg.host, transport_security=security,
         max_request_body_size=MAX_APK_BYTES * 2,  # base64 APK uploads
     )
+    if manage_pool:
+        inner = app.router.lifespan_context
+
+        @contextlib.asynccontextmanager
+        async def lifespan(a):
+            async with inner(a) as state:
+                log.info("pool capacity %d emulators (%d warm)", pool.capacity, pool.min_warm)
+                await pool.start()
+                try:
+                    yield state
+                finally:
+                    log.info("stopping all emulators")
+                    await pool.close()
+
+        app.router.lifespan_context = lifespan
     return BearerAuth(app, cfg.token)
 
 
@@ -367,12 +386,6 @@ async def serve(cfg: Config, backend: Backend) -> None:
     except (OSError, AdbError) as e:
         log.warning("could not start adb server: %s", e)
     pool = Pool(cfg, backend)
-    log.info("pool capacity %d emulators (%d warm)", pool.capacity, pool.min_warm)
-    await pool.start()
     server = uvicorn.Server(uvicorn.Config(build_app(cfg, pool), host=cfg.host, port=cfg.port,
                                            log_level="info", lifespan="on"))
-    try:
-        await server.serve()
-    finally:
-        log.info("stopping all emulators")
-        await pool.close()
+    await server.serve()

@@ -1,6 +1,30 @@
-# emupool
+# pouledroid
 
-**One command turns a Linux server into a shared pool of Android emulators that any AI agent can drive through MCP.**
+**A shared pool of Android emulators that any number of AI agents can drive through MCP, each on its own device.** Run it on your own machine (macOS, Windows, Linux) or on a Linux server for your whole team.
+
+## Quick start: on your own machine
+
+macOS / Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install-local.sh | sh
+pouledroid local
+```
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install-local.ps1 | iex"
+pouledroid local
+```
+
+Then connect your agents (once):
+
+```bash
+claude mcp add --scope user --transport http pouledroid http://127.0.0.1:8765/mcp
+```
+
+## Quick start: on a shared Linux server
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install.sh | sudo bash
@@ -9,18 +33,18 @@ curl -fsSL https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install.sh
 Then, on each machine where your agents run:
 
 ```bash
-claude mcp add --transport http emupool http://YOUR_SERVER:8765/mcp --header "Authorization: Bearer <token printed by the installer>"
+claude mcp add --scope user --transport http pouledroid http://YOUR_SERVER:8765/mcp --header "Authorization: Bearer <token printed by the installer>"
 ```
 
 ## Why
 
 Parallel agents and a single emulator conflict: two agents tapping the same screen break each other's tests.
-Starting one emulator per agent fixes that but costs 2–4 GB of RAM per agent, on every developer's laptop.
+Starting one emulator per agent fixes that but costs 2–4 GB of RAM per agent, with no ceiling.
 Slimmed-down emulator builds save RAM but drop tooling you need.
 
-emupool moves the emulators to one server and **leases** them:
+pouledroid runs the emulators as one pool, on your machine or on a server, and **leases** them:
 
-| Problem | What emupool does |
+| Problem | What pouledroid does |
 |---|---|
 | Agents fight over one device | Each `acquire_device` returns a lease; the device belongs to that agent alone until `release_device`. |
 | One emulator per agent eats RAM | N agents share M < N emulators. Extra agents queue until a device is free. Agents mostly "think", so a device can serve many agents in turn. |
@@ -33,20 +57,49 @@ emupool moves the emulators to one server and **leases** them:
 
 ```
  agent 1 ─┐                       ┌─ emulator-5554  (leased to agent 1)
- agent 2 ─┼── MCP over HTTP ──► emupool ─┼─ emulator-5556  (leased to agent 3)
- agent 3 ─┤   (bearer token)    pool  ├─ emulator-5558  (idle, warm)
+ agent 2 ─┼── MCP over HTTP ──► pouledroid ┼─ emulator-5556  (leased to agent 3)
+ agent 3 ─┤                     pool  ├─ emulator-5558  (idle, warm)
  agent 4 ─┘                       └─ agent 4 waits in the queue…
             all instances: same read-only AVD + clean snapshot
 ```
 
-## Requirements
+## Local mode (`pouledroid local`)
+
+`pouledroid local` sets up on its first run, then serves the pool on `127.0.0.1:8765` until you press Ctrl+C. Stopping it stops every emulator it started.
+
+* **No root, no system service.** Everything lives in `~/.pouledroid` (`%USERPROFILE%\.pouledroid` on Windows).
+* **Reuses Android Studio's SDK** (`ANDROID_HOME`, `~/Library/Android/sdk`, `%LOCALAPPDATA%\Android\Sdk`, `~/Android/Sdk`). It installs only what is missing: the emulator, platform-tools and the system image. With no SDK at all, it downloads the command-line tools into `~/.pouledroid`. Java comes from `JAVA_HOME` or the runtime bundled with Android Studio.
+* **Its own AVD**, `pouledroid-base`, in `~/.pouledroid/avd`, so it never touches the AVDs Android Studio lists.
+* **Lives alongside Android Studio.** Emulator ports already used by your own emulators are skipped.
+* **Agents can use the device directly.** The lease returns the serial (for example `emulator-5556`), so an agent can also run `adb -s emulator-5556 …` or `ANDROID_SERIAL=emulator-5556 ./gradlew connectedAndroidTest` on its own device.
+* **Sized for a workstation.** With `--max auto`, it keeps 6 GB of RAM free for your IDE and browser. Set `--max 2`, for example, for a hard ceiling.
+
+| Option | Default | |
+|---|---|---|
+| `--max` | auto | Max concurrent emulators |
+| `--warm` | 1 | Emulators kept booted for instant leases |
+| `--memory` | 2048 | Guest RAM per emulator (MB) |
+| `--api` / `--variant` | 34 / google_apis | System image |
+| `--show-windows` | off | Show emulator windows (handy to watch agents) |
+| `--sdk PATH` | auto-detected | Android SDK to use |
+| `--port` | 8765 | |
+| `--setup-only` | | Set up without serving |
+| `--reconfigure` | | Rewrite `~/.pouledroid/config.toml` from the options |
+
+Options are saved in `~/.pouledroid/config.toml` on the first run. Edit that file, or rerun with `--reconfigure`.
+
+Hardware acceleration: macOS uses Hypervisor.framework (Apple Silicon gets arm64 images). Windows needs *Windows Hypervisor Platform* or the Android Emulator hypervisor driver. Linux needs KVM. `pouledroid doctor` checks all of this.
+
+## Server mode (`install.sh`)
+
+**Requirements:**
 
 * A Linux server with **KVM**: bare metal, or a VM with nested virtualization. x86_64 recommended.
 * About 2.6 GB of RAM per concurrent emulator at the default `memory_mb = 2048`, plus the host reserve.
 * About 10 GB of disk for the SDK and the system image.
 * Debian/Ubuntu (apt) or Fedora/RHEL (dnf).
 
-## Installer options
+**Installer options:**
 
 ```bash
 sudo ./install.sh --api 34 --variant google_apis --memory 2048 --max auto --warm 1 --port 8765 --ksm
@@ -63,7 +116,7 @@ sudo ./install.sh --api 34 --variant google_apis --memory 2048 --max auto --warm
 | `--ksm` | off | Enable KSM memory deduplication |
 | `--no-service` | | Do not install the systemd unit |
 
-The installer can be run again safely. It installs Java, the Android SDK (cmdline-tools, emulator, platform-tools, system image) under `/opt/emupool`, creates the AVD under `/var/lib/emupool/avd`, cold-boots it once to save the `emupool-clean` snapshot (animations off, lock screen disabled, screen always on), writes `/etc/emupool/config.toml` with a random token, and starts the `emupool` systemd service under a dedicated `emupool` user.
+The installer can be run again safely. It installs Java, the Android SDK (cmdline-tools, emulator, platform-tools, system image) under `/opt/pouledroid`, creates the AVD under `/var/lib/pouledroid/avd`, cold-boots it once to save the `pouledroid-clean` snapshot (animations off, lock screen disabled, screen always on), writes `/etc/pouledroid/config.toml` with a random token, and starts the `pouledroid` systemd service under a dedicated `pouledroid` user.
 
 ## Tools exposed to agents
 
@@ -89,28 +142,30 @@ The server also sends MCP `instructions` that describe the acquire → use → r
 ## Operating it
 
 ```bash
-emupool status                 # who holds which device
-emupool doctor                 # check KVM, SDK, AVD, snapshot, token
-emupool client-config --host my-server.example.com   # print client snippets
-journalctl -u emupool -f       # logs; emulator logs in /var/lib/emupool/logs
-sudo systemctl restart emupool # after editing /etc/emupool/config.toml
+pouledroid status                 # who holds which device
+pouledroid doctor                 # check KVM, SDK, AVD, snapshot, token
+pouledroid client-config --host my-server.example.com   # print client snippets
+journalctl -u pouledroid -f       # logs; emulator logs in /var/lib/pouledroid/logs
+sudo systemctl restart pouledroid # after editing /etc/pouledroid/config.toml
 ```
 
-To change what every device starts from (preinstalled apps, a signed-in account, locale), stop the service, boot the AVD writable, set it up, save the `emupool-clean` snapshot again, and restart. `emupool prepare` automates the default version of this.
+To change what every device starts from (preinstalled apps, a signed-in account, locale), stop the service, boot the AVD writable, set it up, save the `pouledroid-clean` snapshot again, and restart. `pouledroid prepare` automates the default version of this.
 
 HTTP endpoints: `/mcp` (MCP Streamable HTTP), `/status` (JSON, needs the token), `/healthz` (no auth).
 
 ## Security
 
-* Every request except `/healthz` must carry `Authorization: Bearer <token>`. The token is in `/etc/emupool/config.toml`.
+* Every request except `/healthz` must carry `Authorization: Bearer <token>`. The token is in `/etc/pouledroid/config.toml`.
+* Local mode listens on `127.0.0.1` only, without a token. Only programs on your machine can reach it.
 * Traffic is **plain HTTP**. Keep the port on a private network or VPN (Tailscale, WireGuard), or put a TLS reverse proxy (Caddy, nginx) in front of it.
-* Anyone with the token controls the emulators, including `shell` and APK installs. These run inside the emulators, not on the host. `install_apk(server_path=…)` can read any APK path the `emupool` user can read.
+* Anyone with the token controls the emulators, including `shell` and APK installs. These run inside the emulators, not on the host. `install_apk(server_path=…)` can read any APK path the `pouledroid` user can read.
 
 ## Limitations
 
-* At most 16 concurrent emulators per server (adb's auto-discovery range). For more, run several servers.
+* At most 16 concurrent emulators per machine (adb's auto-discovery range). For more, run several servers.
 * `type_text` handles ASCII only: this is a limit of `adb shell input text`.
-* Agents use devices through the MCP tools. Pointing a remote `adb` or Gradle `connectedAndroidTest` at a leased device is not supported yet.
+* In server mode, agents use devices through the MCP tools only. A remote `adb` or Gradle `connectedAndroidTest` cannot be pointed at a leased device yet. In local mode it works.
+* Not yet run against a real emulator on any OS: the test suite, which CI runs on Linux, macOS and Windows, uses stand-in emulators. Please report what breaks on real hardware.
 * Each agent needs its own MCP connection. A single client that runs sub-agents works as long as each sub-agent takes its own lease.
 
 ## Development
@@ -121,4 +176,4 @@ pip install -e '.[test]'
 pytest
 ```
 
-The tests use a fake emulator backend. They cover leasing, queueing, expiry, warm pool, idle shutdown, crash handling, and the MCP server over real HTTP with auth, so they need no Android SDK and no KVM.
+The tests need no Android SDK and no KVM. Unit tests use a fake backend; they cover leasing, queueing, expiry, the warm pool, idle shutdown, crash handling, port conflicts, local setup, and the MCP server over HTTP with auth. `tests/test_e2e_fake_sdk.py` replaces `emulator`, `adb` and `avdmanager` with small scripts. It then runs the real `pouledroid local` setup, the real server process and the real MCP tools from start to finish. CI runs everything on Linux, macOS and Windows.

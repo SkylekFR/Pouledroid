@@ -132,7 +132,7 @@ def interesting(n: Node) -> bool:
 
 async def ui_nodes(adb: Adb) -> list[Node]:
     # dump to the device then cat: `uiautomator dump /dev/tty` is unreliable across versions
-    r = await adb.shell("uiautomator dump /sdcard/emupool_ui.xml >/dev/null && cat /sdcard/emupool_ui.xml",
+    r = await adb.shell("uiautomator dump /sdcard/pouledroid_ui.xml >/dev/null && cat /sdcard/pouledroid_ui.xml",
                         timeout=45)
     r.check("uiautomator dump")
     if "<hierarchy" not in r.text:

@@ -1,4 +1,8 @@
-"""Configuration, loaded from a TOML file (default /etc/emupool/config.toml)."""
+"""Configuration, loaded from a TOML file.
+
+Default location: $POULEDROID_CONFIG, else /etc/pouledroid/config.toml when it exists (server
+install), else ~/.pouledroid/config.toml (local mode).
+"""
 
 from __future__ import annotations
 
@@ -12,7 +16,22 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover
     import tomli as tomllib
 
-DEFAULT_CONFIG_PATH = Path(os.environ.get("EMUPOOL_CONFIG", "/etc/emupool/config.toml"))
+from . import platforms
+
+SERVER_CONFIG_PATH = Path("/etc/pouledroid/config.toml")
+
+
+def default_config_path() -> Path:
+    if os.environ.get("POULEDROID_CONFIG"):
+        return Path(os.environ["POULEDROID_CONFIG"])
+    if not platforms.IS_WINDOWS and SERVER_CONFIG_PATH.exists():
+        return SERVER_CONFIG_PATH
+    return local_config_path()
+
+
+def local_config_path() -> Path:
+    return platforms.local_dir() / "config.toml"
+
 
 # adb only auto-discovers emulators on console ports 5554..5584 (16 instances).
 ADB_AUTODISCOVER_MAX = 16
@@ -26,11 +45,11 @@ class Config:
     token: str = ""  # empty = no auth (only sensible when bound to 127.0.0.1)
 
     # --- Android SDK / AVD ---
-    sdk_root: str = "/opt/emupool/android-sdk"
-    avd_home: str = "/var/lib/emupool/avd"
-    avd_name: str = "emupool-base"
-    snapshot: str = "emupool-clean"
-    state_dir: str = "/var/lib/emupool"
+    sdk_root: str = "/opt/pouledroid/android-sdk"
+    avd_home: str = "/var/lib/pouledroid/avd"
+    avd_name: str = "pouledroid-base"
+    snapshot: str = "pouledroid-clean"
+    state_dir: str = "/var/lib/pouledroid"
 
     # --- Pool sizing ---
     max_emulators: int | str = "auto"  # int, or "auto" = from RAM / CPU
@@ -57,12 +76,16 @@ class Config:
 
     @property
     def emulator_bin(self) -> str:
-        return str(Path(self.sdk_root) / "emulator" / "emulator")
+        return platforms.exe(Path(self.sdk_root) / "emulator" / "emulator")
 
     @property
     def adb_bin(self) -> str:
-        p = Path(self.sdk_root) / "platform-tools" / "adb"
-        return str(p) if p.exists() else "adb"
+        p = platforms.exe(Path(self.sdk_root) / "platform-tools" / "adb")
+        return p if Path(p).exists() else "adb"
+
+    @property
+    def snapshot_dir(self) -> Path:
+        return Path(self.avd_home) / f"{self.avd_name}.avd" / "snapshots" / self.snapshot
 
     def capacity(self) -> int:
         if isinstance(self.max_emulators, int) or str(self.max_emulators).isdigit():
@@ -77,28 +100,17 @@ class Config:
         return env
 
 
-def _meminfo_mb() -> int:
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
-    except OSError:
-        pass
-    return 8192
-
-
 def auto_capacity(memory_mb: int, reserve_mb: int, cores: int) -> int:
     # Each emulator costs its guest RAM plus ~600 MB of emulator/QEMU overhead.
     per_emu = memory_mb + 600
-    by_ram = (_meminfo_mb() - reserve_mb) // per_emu
+    by_ram = (platforms.total_ram_mb() - reserve_mb) // per_emu
     # Emulators mostly idle while an agent "thinks"; allow 2x CPU oversubscription.
     by_cpu = max(1, (os.cpu_count() or 2) * 2 // max(1, cores))
     return max(1, min(by_ram, by_cpu, ADB_AUTODISCOVER_MAX))
 
 
 def load_config(path: str | Path | None = None) -> Config:
-    path = Path(path) if path else DEFAULT_CONFIG_PATH
+    path = Path(path) if path else default_config_path()
     data: dict = {}
     if path.exists():
         with open(path, "rb") as f:
@@ -108,9 +120,9 @@ def load_config(path: str | Path | None = None) -> Config:
     if unknown:
         raise ValueError(f"Unknown config keys in {path}: {sorted(unknown)}")
     cfg = Config(**data)
-    # Environment overrides, handy for containers: EMUPOOL_TOKEN, EMUPOOL_PORT, ...
+    # Environment overrides, handy for containers: POULEDROID_TOKEN, POULEDROID_PORT, ...
     for f in fields(Config):
-        v = os.environ.get(f"EMUPOOL_{f.name.upper()}")
+        v = os.environ.get(f"POULEDROID_{f.name.upper()}")
         if v is None:
             continue
         cur = getattr(cfg, f.name)

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
-from emupool.adb import Result
-from emupool.backend import Instance
+from pouledroid.adb import Result
+from pouledroid.backend import Instance
 
 
 class FakeAdb:
@@ -41,6 +41,7 @@ class FakeBackend:
         self.resets = 0
         self.stopped = 0
         self._alive: set[int] = set()
+        self.foreign_ports: set[int] = set()  # ports held by emulators we don't own
 
     async def boot(self, port):
         await asyncio.sleep(self.boot_delay)
@@ -60,6 +61,9 @@ class FakeBackend:
 
     def alive(self, inst):
         return inst.port in self._alive
+
+    def port_free(self, port):
+        return port not in self.foreign_ports
 
     def kill(self, port):
         self._alive.discard(port)
