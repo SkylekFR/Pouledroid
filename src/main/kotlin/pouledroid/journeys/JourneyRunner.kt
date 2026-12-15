@@ -162,7 +162,7 @@ class JourneyRunner(private val executor: StepExecutor, private val artifactsDir
             val stem = "${result.journey}-${LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))}"
             (dir / "$stem.txt").writeText(result.summary(screenLines = 10_000))
             result.screenshot?.let { (dir / "$stem.jpg").writeBytes(it) }
-            result.artifacts = (dir / "$stem.*").toString()
+            result.artifacts = "${dir / stem}.*" // a glob for display; "*" is not a valid Windows path character
         } catch (e: java.io.IOException) {
             // Artifacts are a bonus: never fail the run because of them.
         }
