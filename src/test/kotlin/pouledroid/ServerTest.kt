@@ -60,7 +60,9 @@ class ServerTest {
                         listOf("acquire_device", "release_device", "screenshot", "ui_tree", "tap_element", "type_text", "install_apk", "shell", "pool_status"),
                     ),
                 )
-                val leaseA = a.call("acquire_device", mapOf("label" to "agent-a")).json
+                val leaseAAnswer = a.call("acquire_device", mapOf("label" to "agent-a"))
+                val leaseA = leaseAAnswer.json
+                assertEquals(leaseA, leaseAAnswer.structuredContent)
                 val leaseB = b.call("acquire_device", mapOf("label" to "agent-b")).json
                 assertNotEquals(leaseA["serial"], leaseB["serial"])
                 assertEquals("1080x2400", leaseA["screen"]!!.jsonPrimitive.content)
@@ -88,7 +90,10 @@ class ServerTest {
                 assertTrue(badKey.isError)
                 assertContains(badKey.text, "unknown key")
 
-                val labels = b.call("pool_status").json["emulators"]!!.jsonArray.map { it.jsonObject["lease_label"]?.jsonPrimitive?.content }
+                val statusAnswer = b.call("pool_status")
+                val status = statusAnswer.json
+                assertEquals(status, statusAnswer.structuredContent)
+                val labels = status["emulators"]!!.jsonArray.map { it.jsonObject["lease_label"]?.jsonPrimitive?.content }
                 assertContains(labels, "agent-b")
             }
         }

@@ -53,6 +53,8 @@ Everything is coroutines. Each MCP call runs in its own coroutine, so agents nev
 
 Every pool emulator runs the same AVD with `-read-only`, booted from the shared `pouledroid-clean` snapshot. A read-only emulator refuses to load a snapshot through its console, so `EmulatorBackend.reset` stops the emulator and starts a new process on the same port from that snapshot; `Backend.reset` therefore returns the instance to use from now on, and the pool swaps it into the slot (and into the lease, for a reset before use). A slot being reset is `RESETTING`, which keeps the reaper from taking the restarting emulator for a crashed one.
 
+After stopping, reset waits up to 10 seconds for both the console and adb ports to become free and fails rather than restarting if they remain occupied. This check does not reserve the ports, so another process can still claim them before the emulator binds them.
+
 An emulator is ready when Android has booted and, with `network_check`, its network works (a route plus a name lookup, see `waitForNetwork`). One whose network stays down for `network_timeout_s` is stopped and started again. Ports come from `emulatorPorts`, from 5584 downwards.
 
 ## SOLID, concretely
