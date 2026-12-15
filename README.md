@@ -164,7 +164,7 @@ pouledroid run --apk app/build/outputs/apk/debug/app-debug.apk --junit report.xm
 pouledroid run login checkout --param email=ci@example.com --server http://emu-box:8765/mcp --token $TOKEN
 ```
 
-The exit code is non-zero on failure, and the JUnit XML works with GitHub Actions, GitLab and Jenkins. Failure screenshots and screen dumps are saved in `<state_dir>/runs/`.
+`--apk` uploads the APK to the server; add `--shared-files` when the server runs on the same machine and can read the file directly. The exit code is non-zero on failure, and the JUnit XML works with GitHub Actions, GitLab and Jenkins. Failure screenshots and screen dumps are saved in `<state_dir>/runs/`.
 
 **The format** is plain YAML: commit it next to your app. Set `journeys_dir` in `config.toml` to a folder in your repo. Example: [`examples/journeys/login.yaml`](examples/journeys/login.yaml).
 
