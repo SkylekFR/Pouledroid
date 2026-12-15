@@ -1,4 +1,10 @@
 # pouledroid
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/pouledroid-wordmark-dark.png">
+    <img src="assets/logo/pouledroid-wordmark-light.png" alt="PouleDroid" width="480">
+  </picture>
+</p>
 
 **A shared pool of Android emulators that any number of AI agents can drive through MCP, each on its own device.** Run it on your own machine (macOS, Windows, Linux) or on a Linux server for your whole team.
 
