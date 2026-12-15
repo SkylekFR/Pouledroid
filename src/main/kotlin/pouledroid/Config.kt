@@ -180,7 +180,11 @@ data class Config(
         fun bool(key: String, default: Boolean) = when (val value = values[key]) {
             null -> default
             is Boolean -> value
-            else -> value.toString().lowercase() in setOf("1", "true", "yes")
+            else -> when (value.toString().lowercase()) {
+                "1", "true", "yes" -> true
+                "0", "false", "no" -> false
+                else -> throw IllegalArgumentException("config $key must be a boolean, got '$value'")
+            }
         }
         fun list(key: String, default: List<String>) = when (val value = values[key]) {
             null -> default
