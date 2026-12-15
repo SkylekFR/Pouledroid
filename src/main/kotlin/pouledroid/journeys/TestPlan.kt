@@ -86,7 +86,7 @@ class TestPlanRunner(
         suspend fun runOne(journey: Journey): PlanEntry = slots.withPermit {
             val device = try {
                 devices.lease("test plan: ${journey.name}", waitSeconds)
-            } catch (e: PoolException) {
+            } catch (e: PouledroidException) {
                 return@withPermit PlanEntry(journey.name, error = e.message ?: "$e")
             }
             serials += device.executor.device.serial
