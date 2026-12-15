@@ -1,0 +1,156 @@
+package pouledroid
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import pouledroid.domain.LeaseException
+import pouledroid.domain.PoolBusyException
+import pouledroid.pool.Pool
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlin.time.measureTime
+
+// These tests use real time (runBlocking): the pool runs its background work on its own threads.
+class PoolTest {
+    private fun makePool(capacity: Int = 2, minWarm: Int = 0, config: Config = Config()): Pair<Pool, FakeBackend> {
+        val backend = FakeBackend()
+        val pool = Pool(config.copy(minWarm = minWarm, maxEmulators = "$capacity"), backend, reaperIntervalSeconds = 3600.0)
+        return pool to backend
+    }
+
+    @Test
+    fun `each agent gets its own device`() = runBlocking {
+        val (pool, backend) = makePool(capacity = 3)
+        val leases = (0 until 3).map { async { pool.acquire("agent-$it") } }.awaitAll()
+        assertEquals(3, leases.map { it.serial }.toSet().size)
+        assertEquals(3, backend.booted)
+        pool.close()
+    }
+
+    @Test
+    fun `extra agents wait, then reuse a reset device`() = runBlocking {
+        val (pool, backend) = makePool(capacity = 1)
+        val first = pool.acquire("a")
+        val second = async { pool.acquire("b", waitSeconds = 5.0) }
+        delay(50)
+        assertFalse(second.isCompleted)
+        assertEquals(1, pool.status().waitingAgents)
+        pool.release(first.id)
+        val lease = withTimeout(2000) { second.await() }
+        assertEquals(first.serial, lease.serial)
+        assertEquals(1, backend.booted)
+        assertEquals(1, backend.resets)
+        assertFailsWith<LeaseException> { pool.get(first.id) } // the old lease is dead
+        pool.close()
+    }
+
+    @Test
+    fun `busy after the wait times out`() = runBlocking {
+        val (pool, _) = makePool(capacity = 1)
+        pool.acquire("a")
+        val elapsed = measureTime {
+            assertFailsWith<PoolBusyException> { pool.acquire("b", waitSeconds = 0.1) }
+        }
+        assertTrue(elapsed.inWholeMilliseconds < 1000)
+        pool.close()
+    }
+
+    @Test
+    fun `an expired lease is taken back`() = runBlocking {
+        val (pool, _) = makePool(capacity = 1, config = Config(leaseTtlSeconds = 0))
+        val lease = pool.acquire("forgetful agent")
+        delay(10)
+        pool.reapOnce()
+        delay(50) // the reset runs in the background
+        assertFailsWith<LeaseException> { pool.get(lease.id) }
+        assertEquals("idle", pool.status().emulators[0].state)
+        pool.close()
+    }
+
+    @Test
+    fun `idle emulators are stopped but warm ones are kept`() = runBlocking {
+        val (pool, backend) = makePool(capacity = 3, minWarm = 1, config = Config(idleShutdownSeconds = 0))
+        val leases = (0 until 3).map { async { pool.acquire("$it") } }.awaitAll()
+        leases.forEach { pool.release(it.id, reset = false) }
+        delay(10)
+        pool.reapOnce()
+        assertEquals(listOf("idle"), pool.status().emulators.map { it.state })
+        assertEquals(2, backend.stopped)
+        pool.close()
+    }
+
+    @Test
+    fun `the warm pool boots at start`() = runBlocking {
+        val (pool, _) = makePool(capacity = 4, minWarm = 2)
+        pool.start()
+        delay(150)
+        assertEquals(listOf("idle", "idle"), pool.status().emulators.map { it.state })
+        val elapsed = measureTime { pool.acquire("fast") }
+        assertTrue(elapsed.inWholeMilliseconds < 50, "took $elapsed: should not boot")
+        pool.close()
+    }
+
+    @Test
+    fun `a crashed emulator is detected`() = runBlocking {
+        val (pool, backend) = makePool(capacity = 1)
+        val lease = pool.acquire("a")
+        backend.kill(lease.port)
+        val error = assertFailsWith<LeaseException> { pool.get(lease.id) }
+        assertContains(error.message!!, "crashed")
+        pool.acquire("b", waitSeconds = 1.0) // its place is free again: boots a new one
+        assertEquals(2, backend.booted)
+        pool.close()
+    }
+
+    @Test
+    fun `a device that fails to reset is dropped`() = runBlocking {
+        val backend = FakeBackend(failReset = true)
+        val pool = Pool(Config(minWarm = 0, maxEmulators = "1"), backend, reaperIntervalSeconds = 3600.0)
+        val lease = pool.acquire("a")
+        pool.release(lease.id)
+        delay(100)
+        assertEquals(emptyList(), pool.status().emulators)
+        assertEquals(1, backend.stopped)
+        pool.close()
+    }
+
+    @Test
+    fun `many agents and few devices never share one`() = runBlocking {
+        val (pool, backend) = makePool(capacity = 3)
+        val holders = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val conflicts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        coroutineScope {
+            repeat(20) { i ->
+                launch(kotlinx.coroutines.Dispatchers.Default) {
+                    val lease = pool.acquire("agent-$i", waitSeconds = 10.0)
+                    if (holders.putIfAbsent(lease.serial, lease.id) != null) conflicts += lease.serial
+                    delay(10)
+                    holders.remove(lease.serial)
+                    pool.release(lease.id)
+                }
+            }
+        }
+        assertEquals(emptyList(), conflicts.toList())
+        assertEquals(3, backend.booted)
+        pool.close()
+    }
+
+    @Test
+    fun `ports used by other emulators are skipped`() = runBlocking {
+        val (pool, backend) = makePool(capacity = 2)
+        backend.foreignPorts = setOf(5554, 5558) // Android Studio emulators, for instance
+        val ports = listOf(async { pool.acquire("a") }, async { pool.acquire("b") }).awaitAll().map { it.port }
+        assertEquals(setOf(5556, 5560), ports.toSet())
+        // The capacity still caps how many *we* run.
+        assertFailsWith<PoolBusyException> { pool.acquire("c", waitSeconds = 0.05) }
+        pool.close()
+    }
+}

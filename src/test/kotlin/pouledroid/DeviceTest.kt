@@ -1,0 +1,99 @@
+package pouledroid
+
+import kotlinx.coroutines.test.runTest
+import pouledroid.android.AdbDevice
+import pouledroid.android.inputTextArgument
+import pouledroid.domain.JourneyException
+import pouledroid.domain.ScreenSize
+import pouledroid.domain.Selector
+import pouledroid.domain.keycode
+import pouledroid.domain.parseUiXml
+import javax.imageio.ImageIO
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+
+class DeviceTest {
+    @Test
+    fun `parses the UI and finds elements with selectors`() {
+        val nodes = parseUiXml(UI_XML)
+        assertEquals(3, nodes.size)
+        val signIn = Selector(text = "sign").find(nodes)!!
+        assertEquals(540 to 1075, signIn.bounds.centerX to signIn.bounds.centerY)
+        assertEquals("Email", Selector(id = "email").find(nodes)?.description)
+        assertNotNull(Selector(id = "com.example:id/email", exact = true).find(nodes))
+        assertNull(Selector(text = "Sign", exact = true).find(nodes))
+        assertNull(Selector(text = "sign", index = 1).find(nodes))
+        assertContains(Selector(desc = "email").find(nodes)!!.describe(), "{clickable,focused}")
+    }
+
+    @Test
+    fun `reads selectors from YAML values`() {
+        assertEquals(Selector(text = "OK"), Selector.parse("OK"))
+        assertEquals(mapOf("id" to "x", "exact" to true), Selector.parse(mapOf("id" to "x", "exact" to true)).toData())
+        assertEquals("x", Selector.parse(mapOf("text" to "x", "direction" to "up"), extraKeys = setOf("direction")).text)
+        for (bad in listOf(mapOf("colour" to "red"), mapOf("text" to "x", "colour" to "red"), 3)) {
+            assertFailsWith<JourneyException> { Selector.parse(bad) }
+        }
+    }
+
+    @Test
+    fun `a recorded tap becomes the most specific selector`() {
+        val nodes = parseUiXml(UI_XML)
+        assertEquals(Selector(id = "login", exact = true), Selector.forPoint(nodes, 540, 1075))
+        assertEquals(Selector(id = "email", exact = true), Selector.forPoint(nodes, 540, 660))
+        assertNull(Selector.forPoint(nodes, 5, 5)) // only the unlabeled root there
+    }
+
+    @Test
+    fun `text is escaped for adb input`() {
+        val argument = inputTextArgument("it's a \$test & more")
+        // Once the device's shell unquotes it, `input` sees %s for spaces and the other characters as is.
+        assertEquals("it's%sa%s\$test%s&%smore", shellUnquote(argument))
+        assertFailsWith<JourneyException> { inputTextArgument("héllo") }
+    }
+
+    @Test
+    fun keycodes() {
+        assertEquals("KEYCODE_BACK", keycode("back"))
+        assertEquals("66", keycode("66"))
+        assertEquals("KEYCODE_CAMERA", keycode("keycode_camera"))
+        assertFailsWith<JourneyException> { keycode("nope") }
+    }
+
+    @Test
+    fun `screenshots are shrunk and the override screen size wins`() = runTest {
+        val adb = object : pouledroid.android.Adb {
+            override val serial = "emulator-5554"
+            override suspend fun run(vararg args: String, timeoutSeconds: Double) = when {
+                args[0] == "exec-out" -> pouledroid.android.CommandResult(0, pngImage(1080, 2400))
+                args[1] == "wm size" -> pouledroid.android.CommandResult(0, "Physical size: 1080x2400\nOverride size: 720x1600\n")
+                else -> pouledroid.android.CommandResult(0, "")
+            }
+        }
+        val device = AdbDevice(adb)
+        val shot = device.screenshot(1200)
+        assertEquals(ScreenSize(1080, 2400), shot.deviceSize)
+        assertEquals(0.5, shot.scale)
+        val image = ImageIO.read(shot.jpeg.inputStream())
+        assertEquals(540 to 1200, image.width to image.height)
+        assertEquals(ScreenSize(720, 1600), device.screenSize())
+    }
+
+    @Test
+    fun `device commands become adb shell commands`() = runTest {
+        val adb = FakeAdb()
+        val device = AdbDevice(adb)
+        device.tap(1, 2)
+        device.swipe(1, 2, 3, 4, 100)
+        device.typeText("a b")
+        device.pressKey("back")
+        assertEquals(
+            listOf("input tap 1 2", "input swipe 1 2 3 4 100", "input text a%sb", "input keyevent KEYCODE_BACK"),
+            adb.calls.map { it[1] },
+        )
+    }
+}

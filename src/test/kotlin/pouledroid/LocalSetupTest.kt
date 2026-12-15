@@ -1,0 +1,139 @@
+package pouledroid
+
+import kotlinx.coroutines.test.runTest
+import pouledroid.android.Downloader
+import pouledroid.android.SdkCommandRunner
+import pouledroid.android.extractZip
+import pouledroid.setup.LocalOptions
+import pouledroid.setup.localSetup
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.io.path.Path
+import kotlin.io.path.createDirectories
+import kotlin.io.path.createTempDirectory
+import kotlin.io.path.div
+import kotlin.io.path.exists
+import kotlin.io.path.isExecutable
+import kotlin.io.path.outputStream
+import kotlin.io.path.readText
+import kotlin.io.path.writeText
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/** Stands in for sdkmanager/avdmanager, the download and the snapshot boot. */
+class SetupHarness(val tmp: Path) {
+    val calls = mutableListOf<List<String>>()
+    val downloads = mutableListOf<String>()
+    val home = tmp / "home"
+
+    /** An SDK with adb, the emulator and a system image, but no AVD and no command-line tools yet. */
+    val sdk: Path = (tmp / "sdk").also { sdk ->
+        for (program in listOf(sdk / "platform-tools" / "adb", sdk / "emulator" / "emulator")) {
+            Platform.executable(program).also { it.parent.createDirectories() }.writeText("")
+        }
+        (sdk / "system-images" / "android-34" / "google_apis" / Platform.systemImageAbi()).createDirectories()
+    }
+
+    private val runner = SdkCommandRunner { command, environment, _, _ ->
+        calls += command
+        if ("avdmanager" in command[0]) {
+            val avdHome = Path(environment.getValue("ANDROID_AVD_HOME"))
+            (avdHome / "pouledroid-base.avd").createDirectories()
+            (avdHome / "pouledroid-base.ini").writeText("path=x\n")
+            (avdHome / "pouledroid-base.avd" / "config.ini").writeText("hw.ramSize=1536\nhw.keyboard=no\n")
+        }
+        ""
+    }
+
+    private val downloader = Downloader { url, destination ->
+        downloads += url
+        ZipOutputStream(destination.outputStream()).use { zip ->
+            for (tool in listOf("sdkmanager", "avdmanager")) {
+                zip.putNextEntry(ZipEntry("cmdline-tools/bin/${Platform.executable(Path(tool), script = true)}"))
+                zip.closeEntry()
+            }
+        }
+    }
+
+    suspend fun setup(options: LocalOptions) = localSetup(
+        options, home = home, runner = runner, downloader = downloader, javaHome = tmp / "jdk",
+        prepareSnapshot = { it.snapshotDir.createDirectories() },
+    )
+}
+
+class LocalSetupTest {
+    private val harness = SetupHarness(createTempDirectory("pouledroid-test"))
+
+    @Test
+    fun `the first run sets everything up`() = runTest {
+        val config = harness.setup(LocalOptions(sdk = harness.sdk, memoryMb = 3072, maxEmulators = "3"))
+        assertEquals("127.0.0.1", config.host)
+        assertEquals("", config.token)
+        assertEquals(harness.sdk, config.sdkRoot) // Windows paths survive the TOML round trip
+        assertEquals(3, config.capacity())
+        assertEquals(3072, config.memoryMb)
+        assertTrue(harness.calls.any { "avdmanager" in it[0] }, "AVD created")
+        assertTrue(harness.calls.none { "sdkmanager" in it[0] }, "packages were already installed")
+        assertEquals(1, harness.downloads.size) // the command-line tools, for avdmanager
+        assertContains(harness.downloads[0], "commandlinetools-")
+        val ini = (config.avdHome / "pouledroid-base.avd" / "config.ini").readText()
+        assertContains(ini, "hw.ramSize=3072")
+        assertContains(ini, "hw.keyboard=yes")
+        assertEquals(1, Regex("hw.keyboard").findAll(ini).count())
+        assertTrue(config.snapshotDir.exists())
+    }
+
+    @Test
+    fun `the second run reuses the config`() = runTest {
+        harness.setup(LocalOptions(sdk = harness.sdk))
+        val calls = harness.calls.size
+        val config = harness.setup(LocalOptions(sdk = Path("/somewhere/else"), api = 99))
+        assertEquals(calls, harness.calls.size) // nothing reinstalled, the AVD is kept
+        assertEquals(harness.sdk, config.sdkRoot)
+    }
+
+    @Test
+    fun `a missing system image is installed`() = runTest {
+        harness.setup(LocalOptions(sdk = harness.sdk, api = 35))
+        val install = harness.calls.first { "sdkmanager" in it[0] && "--install" in it }
+        assertTrue(install.any { it.startsWith("system-images;android-35;google_apis;") })
+    }
+
+    @Test
+    fun `programs extracted from a zip are executable`() {
+        if (Platform.isWindows) return // no Unix permissions there
+        val tmp = createTempDirectory()
+        val zip = tmp / "t.zip"
+        ZipOutputStream(zip.outputStream()).use {
+            it.putNextEntry(ZipEntry("cmdline-tools/bin/sdkmanager"))
+            it.write("#!/bin/sh\n".toByteArray())
+            it.closeEntry()
+        }
+        extractZip(zip, tmp / "out")
+        assertTrue((tmp / "out" / "cmdline-tools" / "bin" / "sdkmanager").isExecutable())
+    }
+
+    @Test
+    fun `platform helpers`() {
+        assertTrue(Platform.totalRamMb() > 0)
+        assertTrue(Platform.systemImageAbi() in setOf("x86_64", "arm64-v8a"))
+        assertEquals(Platform.isWindows, Platform.executable(Path("emulator")).toString().endsWith(".exe"))
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use {
+            assertTrue(Platform.portInUse(it.localPort))
+        }
+    }
+
+    @Test
+    fun `a server config written by install_sh still loads`() {
+        val file = Files.createTempFile("config", ".toml")
+        file.writeText("host = \"0.0.0.0\"\ntoken = \"t\"\nmax_emulators = \"auto\"\nmin_warm = 1\nextra_args = [\"-no-metrics\", \"-no-snapshot\"]\n")
+        val config = Config.load(file)
+        assertTrue(config.capacity() >= 1)
+        assertEquals(listOf("-no-metrics", "-no-snapshot"), config.extraArgs)
+    }
+}
