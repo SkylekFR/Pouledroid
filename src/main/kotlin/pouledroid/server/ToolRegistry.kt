@@ -89,10 +89,12 @@ class Args(private val values: JsonObject, private val params: Map<String, Param
     }
 }
 
-/** What a tool sends back to the agent. */
+/** What a tool sends back to the agent. [isError] marks a failure that still carries details (a failed step, a failed journey). */
 sealed interface Reply {
-    data class Text(val text: String) : Reply
-    data class Image(val jpeg: ByteArray, val text: String) : Reply
+    val isError: Boolean
+
+    data class Text(val text: String, override val isError: Boolean = false) : Reply
+    data class Image(val jpeg: ByteArray, val text: String, override val isError: Boolean = false) : Reply
 }
 
 fun text(value: String): Reply = Reply.Text(value)
@@ -138,12 +140,13 @@ class ToolRegistry(private val server: Server) {
      */
     private suspend fun replyToResult(tool: String, call: suspend () -> Reply): CallToolResult = try {
         when (val reply = call()) {
-            is Reply.Text -> CallToolResult(listOf(TextContent(reply.text)))
+            is Reply.Text -> CallToolResult(listOf(TextContent(reply.text)), isError = reply.isError)
             is Reply.Image -> CallToolResult(
                 buildList<ContentBlock> {
                     add(ImageContent(Base64.getEncoder().encodeToString(reply.jpeg), "image/jpeg"))
                     if (reply.text.isNotEmpty()) add(TextContent(reply.text))
                 },
+                isError = reply.isError,
             )
         }
     } catch (e: PouledroidException) {

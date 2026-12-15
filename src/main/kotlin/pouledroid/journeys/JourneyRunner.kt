@@ -67,6 +67,8 @@ class JourneyResult(
     /** The interesting elements of the screen when it failed. */
     var screen: String = ""
     var screenshot: ByteArray? = null
+    /** Image pixels per device pixel of [screenshot]. */
+    var screenshotScale: Double = 1.0
     /** Where the failure files were saved, if anywhere. */
     var artifacts: String = ""
 
@@ -147,10 +149,12 @@ class JourneyRunner(private val executor: StepExecutor, private val artifactsDir
         }
         result.screen = describeScreen(nodes)
         if (screenshot) {
-            result.screenshot = try {
-                device.screenshot(960).jpeg
+            try {
+                val shot = device.screenshot(960)
+                result.screenshot = shot.jpeg
+                result.screenshotScale = shot.scale
             } catch (e: DeviceException) {
-                null
+                // No screenshot: the screen description is enough.
             }
         }
         artifactsDir?.let { saveArtifacts(result, it) }

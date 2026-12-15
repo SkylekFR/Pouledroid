@@ -45,10 +45,10 @@ fun ToolRegistry.leaseTools(app: AppContext) {
 
     tool(
         "release_device",
-        """Give the emulator back to the pool. reset=True (default) restores the clean snapshot
-        before the next agent gets it.""",
+        """Give the emulator back to the pool. reset=true restores the clean snapshot before the
+        next agent gets it; the default comes from the server's reset_on_release setting.""",
         string("lease_id"),
-        boolean("reset", default = true),
+        boolean("reset", default = app.config.resetOnRelease),
     ) { args ->
         val discarded = app.sessions.close(args.string("lease_id"), args.bool("reset"))
         text("released" + if (discarded) " (an unsaved recording on this lease was discarded)" else "")
