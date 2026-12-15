@@ -65,7 +65,16 @@ data class Node(
 /** Reads the XML of a UI Automator dump into a flat list of nodes, in document order. */
 fun parseUiXml(xml: String): List<Node> {
     val start = xml.indexOf("<?xml").takeIf { it >= 0 } ?: xml.indexOf("<hierarchy").takeIf { it >= 0 } ?: 0
-    val document = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+    val factory = DocumentBuilderFactory.newInstance().apply {
+        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        setFeature("http://xml.org/sax/features/external-general-entities", false)
+        setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "")
+        setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+        isXIncludeAware = false
+        isExpandEntityReferences = false
+    }
+    val document = factory.newDocumentBuilder()
         .parse(InputSource(StringReader(xml.substring(start).trim())))
     val nodes = mutableListOf<Node>()
 
