@@ -49,6 +49,11 @@ class DeviceSession(private val lease: Lease, val device: Device, context: StepC
      */
     override suspend fun <T> keepAlive(block: suspend () -> T): T = lease.keepAlive(block)
 
+    /** Runs a replay without interleaving live steps or adding replayed steps to a recording. */
+    suspend fun <T> replay(block: suspend () -> T): T = keepAlive {
+        recordingLock.withLock { block() }
+    }
+
     /**
      * Runs a step now. When recording, keeps it (in its replayable form) once it succeeded.
      * [timeoutSeconds] overrides the step's timeout; when it is longer than the replay would wait,

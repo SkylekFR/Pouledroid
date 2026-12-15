@@ -1,6 +1,7 @@
 package pouledroid
 
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -361,6 +362,42 @@ private class SlowBoot(val fake: FakeBackend, private val bootMillis: Long) : Ba
 class PoolHandoverTest {
     private fun makePool(capacity: Int = 1, backend: FakeBackend = FakeBackend()) =
         Pool(Config(minWarm = 0, maxEmulators = "$capacity"), backend, reaperIntervalSeconds = 3600.0) to backend
+
+    @Test
+    fun `close waits for active and releasing lease operations`() = runBlocking<Unit> {
+        for (releaseFirst in listOf(false, true)) {
+            val (pool, backend) = makePool()
+            val lease = pool.acquire("a")
+            val started = CompletableDeferred<Unit>()
+            val stopping = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val operation = async {
+                runCatching {
+                    lease.keepAlive {
+                        started.complete(Unit)
+                        try {
+                            delay(10_000)
+                        } finally {
+                            withContext(NonCancellable) {
+                                stopping.complete(Unit)
+                                finish.await()
+                            }
+                        }
+                    }
+                }
+            }
+            started.await()
+            if (releaseFirst) pool.release(lease.id, reset = false)
+            val close = async { pool.close() }
+            withTimeout(2000) { stopping.await() }
+            assertFalse(close.isCompleted)
+            assertEquals(0, backend.stopped)
+            finish.complete(Unit)
+            withTimeout(2000) { close.await() }
+            assertTrue(operation.await().exceptionOrNull() is LeaseException)
+            assertEquals(1, backend.stopped)
+        }
+    }
 
     @Test
     fun `a release stops the holder's running operations before the device is handed out`() = runBlocking<Unit> {

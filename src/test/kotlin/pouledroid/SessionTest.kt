@@ -1,6 +1,7 @@
 package pouledroid
 
 import kotlinx.coroutines.async
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import pouledroid.domain.LeaseException
@@ -55,6 +56,31 @@ class SessionTest {
             step.await()
             assertEquals(listOf(mapOf("sleep" to 0.3)), first)
             assertEquals(emptyList(), session.stopRecording { it.steps })
+        }
+    }
+
+    @Test
+    fun `replay serializes live steps and does not record them as replay steps`() = runBlocking<Unit> {
+        TestServer(config).use { server ->
+            val session = server.app.sessions.open("a", 1.0)
+            session.startRecording("rec")
+            val started = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val replay = async {
+                session.replay {
+                    started.complete(Unit)
+                    finish.await()
+                    session.executor.execute(mapOf("sleep" to 0))
+                }
+            }
+            started.await()
+            val step = async { session.perform(mapOf("sleep" to 0)) }
+            delay(50)
+            assertFalse(step.isCompleted)
+            finish.complete(Unit)
+            replay.await()
+            step.await()
+            assertEquals(listOf(mapOf("sleep" to 0)), session.stopRecording { it.steps })
         }
     }
 

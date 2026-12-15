@@ -141,13 +141,12 @@ fun ToolRegistry.journeyTools(app: AppContext) {
     ) { args ->
         val session = app.sessions.get(args.string("lease_id"))
         val journey = app.store.get(args.string("name"))
-        // The replay can outlast lease_ttl_s: keep the lease alive until it is over.
-        val result = session.keepAlive {
-            JourneyRunner(session.executor, app.config.runsPath).run(
+        session.replay {
+            val result = JourneyRunner(session.executor, app.config.runsPath).run(
                 journey, args.stringMap("params"), screenshotOnFailure = args.bool("screenshot_on_failure"),
             )
+            journeyReply(session, result)
         }
-        journeyReply(session, result)
     }
 
     tool(
