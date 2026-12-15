@@ -4,7 +4,16 @@
 
 ## Quick start: on your own machine
 
-macOS / Linux:
+macOS, with Homebrew:
+
+```bash
+brew tap skylekfr/pouledroid https://github.com/SkylekFR/Pouledroid
+brew install pouledroid
+pouledroid local --setup-only
+brew services start pouledroid      # or run `pouledroid local` in a terminal
+```
+
+macOS / Linux, without Homebrew:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SkylekFR/Pouledroid/main/install-local.sh | sh
@@ -218,6 +227,13 @@ HTTP endpoints: `/mcp` (MCP Streamable HTTP), `/status` (JSON, needs the token),
 * In server mode, agents use devices through the MCP tools only. A remote `adb` or Gradle `connectedAndroidTest` cannot be pointed at a leased device yet. In local mode it works.
 * Not yet run against a real emulator on any OS: the test suite, which CI runs on Linux, macOS and Windows, uses stand-in emulators. Please report what breaks on real hardware.
 * Each agent needs its own MCP connection. A single client that runs sub-agents works as long as each sub-agent takes its own lease.
+
+## Releasing
+
+1. Bump `version` in `pyproject.toml` and `pouledroid/__init__.py`, then merge to `main`.
+2. Push a tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+`.github/workflows/release.yml` creates the GitHub release and points `Formula/pouledroid.rb` at the tag's tarball (URL and sha256, committed to `main`). From then on, `brew install` / `brew upgrade` get that version. Until the first tag exists, install with `brew install --HEAD pouledroid`.
 
 ## Development
 

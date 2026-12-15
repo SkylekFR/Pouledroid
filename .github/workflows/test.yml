@@ -25,3 +25,32 @@ jobs:
       - name: shellcheck installers
         if: runner.os == 'Linux'
         run: shellcheck -S warning install.sh install-local.sh
+
+  homebrew:
+    # Installs this commit through the formula, as a user would from the tap.
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package this commit like a release tarball
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          TARBALL="$RUNNER_TEMP/pouledroid-$VERSION.tar.gz"
+          git archive --format=tar.gz --prefix="Pouledroid-$VERSION/" -o "$TARBALL" HEAD
+          SHA=$(shasum -a 256 "$TARBALL" | cut -d' ' -f1)
+          sed -i '' -e "s|^  url \".*\"|  url \"file://$TARBALL\"|" -e "s|^  sha256 \".*\"|  sha256 \"$SHA\"|" Formula/pouledroid.rb
+      - name: Install from a local tap
+        run: |
+          brew tap-new --no-git local/pouledroid
+          cp Formula/pouledroid.rb "$(brew --repository)/Library/Taps/local/homebrew-pouledroid/Formula/"
+          brew install --verbose local/pouledroid/pouledroid
+      - name: brew test
+        run: brew test --verbose local/pouledroid/pouledroid
+      - name: Installed command works
+        run: |
+          pouledroid --version
+          pouledroid client-config --help
+      - name: brew style
+        run: brew style Formula/pouledroid.rb
