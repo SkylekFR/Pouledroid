@@ -7,6 +7,7 @@ import com.github.ajalt.clikt.core.requireObject
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.multiple
 import com.github.ajalt.clikt.parameters.options.default
+import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.types.int
@@ -16,16 +17,18 @@ import pouledroid.Config
 import pouledroid.PouledroidClient
 import pouledroid.ServerException
 import pouledroid.journeys.PlanReport
-import pouledroid.server.LOCAL_HOSTS
-import java.net.URI
 import kotlin.io.path.Path
 import kotlin.io.path.exists
 
-/** How to hand the APK to the server: as a URL, as a path when the server is this machine, else uploaded. */
-suspend fun apkArgs(apk: String?, serverUrl: String, client: PouledroidClient): Map<String, String> = when {
+/**
+ * How to hand the APK to the server: as a URL, else uploaded (streamed, so any size fits the heap).
+ * A localhost URL does not prove the server sees our files (Docker, SSH tunnels), so the bare path
+ * is sent only when [sharedFiles] says the server can read it.
+ */
+suspend fun apkArgs(apk: String?, client: PouledroidClient, sharedFiles: Boolean = false): Map<String, String> = when {
     apk == null -> emptyMap()
     apk.startsWith("http://") || apk.startsWith("https://") -> mapOf("apk_url" to apk)
-    URI(serverUrl).host in LOCAL_HOSTS -> mapOf("apk_server_path" to Path(apk).toAbsolutePath().toString())
+    sharedFiles -> mapOf("apk_server_path" to Path(apk).toAbsolutePath().toString())
     else -> mapOf("apk_server_path" to client.uploadApk(Path(apk)))
 }
 
@@ -34,6 +37,10 @@ class RunCommand : CliktCommand(name = "run") {
     private val global by requireObject<GlobalOptions>()
     private val journeys by argument(help = "journey names (default: all)").multiple()
     private val apk by option(help = "APK to install on each device first: a path or a URL")
+    private val sharedFiles by option(
+        "--shared-files",
+        help = "the server can read the --apk path as is (same machine or shared folder): send the path instead of uploading",
+    ).flag()
     private val param by option("--param", metavar = "KEY=VALUE", help = "a journey parameter (repeatable)").multiple()
     private val parallel by option(help = "most journeys at once (0 = the pool's size)").int().default(0)
     private val wait by option(help = "seconds to wait for a free device").int().default(600)
@@ -58,7 +65,7 @@ class RunCommand : CliktCommand(name = "run") {
                 PouledroidClient.connect(url, token ?: config.token).use { client ->
                     val names = journeys.ifEmpty { client.journeyNames() }
                     if (names.isEmpty()) throw ServerException("no journeys saved on the server")
-                    client.runTestPlan(names, mapOf("params" to params, "parallel" to parallel, "wait_seconds" to wait) + apkArgs(apk, url, client))
+                    client.runTestPlan(names, mapOf("params" to params, "parallel" to parallel, "wait_seconds" to wait) + apkArgs(apk, client, sharedFiles))
                 }
             }
         } catch (e: ServerException) {

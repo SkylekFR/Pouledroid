@@ -10,6 +10,8 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 import kotlin.io.path.Path
@@ -34,7 +36,10 @@ fun interface Downloader {
     fun download(url: String, destination: Path)
 }
 
-val runSdkCommand = SdkCommandRunner { command, environment, input, what ->
+val runSdkCommand: SdkCommandRunner = sdkCommandRunner(timeout = Duration.ofHours(1))
+
+/** Runs SDK tools for real, killing any that runs longer than [timeout]. */
+fun sdkCommandRunner(timeout: Duration) = SdkCommandRunner { command, environment, input, what ->
     val builder = ProcessBuilder(command).redirectErrorStream(true).redirectInput(ProcessBuilder.Redirect.PIPE)
     builder.environment().apply { clear(); putAll(environment) }
     val process = try {
@@ -42,23 +47,41 @@ val runSdkCommand = SdkCommandRunner { command, environment, input, what ->
     } catch (e: java.io.IOException) {
         throw SetupException("cannot run $what: ${e.message}")
     }
+    // Read the output on its own thread while we wait, so a tool that hangs with its output
+    // still open cannot block us past the timeout.
+    val output = CompletableFuture.supplyAsync { process.inputStream.bufferedReader().readText() }
     try {
         process.outputStream.bufferedWriter().use { it.write(input) } // answers "y" to license prompts
     } catch (e: java.io.IOException) {
         // The tool exited without reading its input: fine.
     }
-    val output = process.inputStream.bufferedReader().readText()
-    process.waitFor(1, TimeUnit.HOURS)
-    if (process.exitValue() != 0) throw SetupException("$what failed:\n${output.takeLast(3000)}")
-    output
+    if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+        process.descendants().forEach { it.destroyForcibly() }
+        process.destroyForcibly()
+        runCatching { process.inputStream.close() }
+        throw SetupException("$what timed out after ${timeout.toSeconds()}s and was stopped")
+    }
+    // The tool has exited; its output ends unless a child it left behind still holds it open.
+    val text = try {
+        output.get(10, TimeUnit.SECONDS)
+    } catch (e: Exception) {
+        ""
+    }
+    if (process.exitValue() != 0) throw SetupException("$what failed:\n${text.takeLast(3000)}")
+    text
 }
 
 val httpDownload = Downloader { url, destination ->
     val client = HttpClient.newBuilder()
         .followRedirects(HttpClient.Redirect.NORMAL)
         .proxy(ProxySelector.getDefault())
+        .connectTimeout(Duration.ofSeconds(30))
         .build()
-    val response = client.send(HttpRequest.newBuilder(URI(url)).build(), HttpResponse.BodyHandlers.ofFile(destination))
+    val response = try {
+        client.send(HttpRequest.newBuilder(URI(url)).build(), HttpResponse.BodyHandlers.ofFile(destination))
+    } catch (e: java.io.IOException) {
+        throw SetupException("cannot download $url (${e.message ?: e.javaClass.simpleName}); check the network connection and proxy settings")
+    }
     if (response.statusCode() != 200) throw SetupException("download of $url failed: HTTP ${response.statusCode()}")
 }
 

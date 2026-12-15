@@ -66,15 +66,18 @@ class Args(private val values: JsonObject, private val params: Map<String, Param
 
     fun int(name: String): Int = primitive(name)?.let {
         it.longOrNull?.toInt() ?: it.doubleOrNull?.toInt() ?: throw JourneyException("$name must be a number")
-    } ?: params.getValue(name).default as Int
+    } ?: default(name) as Int
 
     fun double(name: String): Double = primitive(name)?.let {
         it.doubleOrNull ?: throw JourneyException("$name must be a number")
-    } ?: (params.getValue(name).default as Number).toDouble()
+    } ?: (default(name) as Number).toDouble()
 
     fun bool(name: String): Boolean = primitive(name)?.let {
         it.booleanOrNull ?: throw JourneyException("$name must be true or false")
-    } ?: params.getValue(name).default as Boolean
+    } ?: default(name) as Boolean
+
+    /** The declared default of an argument the caller left out; none means it was required. */
+    private fun default(name: String): Any = params[name]?.default ?: throw JourneyException("$name is required")
 
     fun stringList(name: String): List<String> = when (val value = raw(name)) {
         null -> emptyList()
@@ -89,10 +92,12 @@ class Args(private val values: JsonObject, private val params: Map<String, Param
     }
 }
 
-/** What a tool sends back to the agent. */
+/** What a tool sends back to the agent. [isError] marks a failure that still carries details (a failed step, a failed journey). */
 sealed interface Reply {
-    data class Text(val text: String) : Reply
-    data class Image(val jpeg: ByteArray, val text: String) : Reply
+    val isError: Boolean
+
+    data class Text(val text: String, override val isError: Boolean = false) : Reply
+    data class Image(val jpeg: ByteArray, val text: String, override val isError: Boolean = false) : Reply
 }
 
 fun text(value: String): Reply = Reply.Text(value)
@@ -138,12 +143,13 @@ class ToolRegistry(private val server: Server) {
      */
     private suspend fun replyToResult(tool: String, call: suspend () -> Reply): CallToolResult = try {
         when (val reply = call()) {
-            is Reply.Text -> CallToolResult(listOf(TextContent(reply.text)))
+            is Reply.Text -> CallToolResult(listOf(TextContent(reply.text)), isError = reply.isError)
             is Reply.Image -> CallToolResult(
                 buildList<ContentBlock> {
                     add(ImageContent(Base64.getEncoder().encodeToString(reply.jpeg), "image/jpeg"))
                     if (reply.text.isNotEmpty()) add(TextContent(reply.text))
                 },
+                isError = reply.isError,
             )
         }
     } catch (e: PouledroidException) {

@@ -1,0 +1,179 @@
+package pouledroid
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonPrimitive
+import pouledroid.android.Adb
+import pouledroid.android.AdbDevice
+import pouledroid.android.CommandResult
+import pouledroid.domain.JourneyException
+import pouledroid.journeys.Journey
+import pouledroid.journeys.JourneyRunner
+import pouledroid.journeys.StepContext
+import pouledroid.journeys.StepExecutor
+import pouledroid.journeys.YamlJourneyStore
+import pouledroid.journeys.parametrize
+import pouledroid.journeys.recordable
+import pouledroid.journeys.substitute
+import kotlin.io.path.createTempDirectory
+import kotlin.io.path.div
+import kotlin.io.path.listDirectoryEntries
+import kotlin.io.path.name
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/** A fake device whose screen can be made unreadable, as when the emulator goes offline. */
+private class UnreadableScreen(val fake: FakeDevice) : Adb {
+    override val serial = fake.serial
+    var readable = true
+
+    override suspend fun run(vararg args: String, timeoutSeconds: Double): CommandResult =
+        if (!readable && args[0] == "shell" && args[1].startsWith("uiautomator dump")) {
+            CommandResult(1, "", "ERROR: could not get idle state")
+        } else {
+            fake.run(*args, timeoutSeconds = timeoutSeconds)
+        }
+}
+
+private fun context(adb: Adb, allowShell: Boolean = true) =
+    StepContext(AdbDevice(adb), pollMillis = 10, settleMillis = 0, allowShell = allowShell)
+
+private fun FakeDevice.swipes() = log.count { it.startsWith("input swipe") }
+
+class JourneyEngineTest {
+    @Test
+    fun `parametrize scans each string once`() {
+        val params = mapOf("email" to "bob", "password" to "e")
+        val steps = listOf(mapOf("type" to "bob"), mapOf("type" to "hello"))
+        val parametrized = parametrize(steps, params)
+        assertEquals(listOf(mapOf("type" to "{{email}}"), mapOf("type" to "h{{password}}llo")), parametrized)
+        assertEquals(steps, substitute(parametrized, params))
+    }
+
+    @Test
+    fun `placeholders pass structural validation and resolved values are checked before running`() = runTest {
+        val yaml = "name: keys\nparams:\n  key: back\n  delay: '0'\nsteps:\n  - press: \"{{key}}\"\n  - sleep: \"{{delay}}\"\n"
+        val journey = Journey.fromYaml(yaml)
+        val device = FakeDevice()
+        assertTrue(JourneyRunner(StepExecutor(context(device))).run(journey).ok)
+
+        val untouched = FakeDevice()
+        val error = assertFailsWith<JourneyException> {
+            JourneyRunner(StepExecutor(context(untouched))).run(journey, mapOf("delay" to "soon"))
+        }
+        assertContains(error.message!!, "step 2: sleep takes a number")
+        assertTrue(untouched.log.none { it.startsWith("input keyevent") }, "nothing ran")
+    }
+
+    @Test
+    fun `a single step can be written in block style`() {
+        val expected = listOf(mapOf("tap" to mapOf("text" to "Sign in")))
+        assertEquals(expected, Journey.singleStep("tap:\n  text: Sign in").steps)
+        assertEquals(expected, Journey.singleStep("- tap:\n    text: Sign in").steps)
+        assertEquals(listOf(mapOf("tap" to "OK")), Journey.singleStep("tap: OK").steps)
+    }
+
+    @Test
+    fun `shell steps are refused when the server disallows them`() = runTest {
+        val device = FakeDevice()
+        val journey = Journey.fromYaml("name: sh\nsteps:\n  - shell: echo hi\n")
+        val result = JourneyRunner(StepExecutor(context(device, allowShell = false))).run(journey)
+        assertFalse(result.ok)
+        assertContains(result.failedStep!!.error, "allow_shell")
+        assertTrue("echo hi" !in device.log)
+
+        // A context can lose shell access, never gain it.
+        val open = context(device)
+        assertFalse(open.restrictShell(false).allowShell)
+        assertTrue(open.restrictShell(true).allowShell)
+        assertFalse(context(device, allowShell = false).restrictShell(true).allowShell)
+    }
+
+    @Test
+    fun `allow_shell false also covers run_step and saved journeys`() = runBlocking<Unit> {
+        val tmp = createTempDirectory("pouledroid-noshell")
+        val config = Config(
+            host = "127.0.0.1", maxEmulators = "1", minWarm = 0, stateDir = tmp,
+            journeysDir = (tmp / "j").toString(), allowShell = false,
+        )
+        val devices = mutableListOf<FakeDevice>()
+        val backend = FakeBackend(adbFactory = { FakeDevice(it.serial).also(devices::add) })
+        TestServer(config, backend).use { server ->
+            TestClient.connect(server.url).use { c ->
+                val lease = mapOf("lease_id" to c.call("acquire_device", mapOf("label" to "t")).json["lease_id"]!!.jsonPrimitive.content)
+                assertContains(c.call("run_step", lease + mapOf("step" to "shell: echo pwned")).text, "allow_shell")
+                c.call("save_journey", mapOf("name" to "sh", "yaml_text" to "name: sh\nsteps:\n  - shell: echo pwned\n"))
+                assertContains(c.call("run_journey", lease + mapOf("name" to "sh")).text, "FAIL")
+                assertTrue(devices.none { "echo pwned" in it.log })
+            }
+        }
+    }
+
+    @Test
+    fun `scroll_to swipes at most max_swipes times and looks after each swipe`() = runTest {
+        val home = FakeDevice().apply { screen = "home" }
+        val executor = StepExecutor(context(home))
+        executor.execute(mapOf("scroll_to" to mapOf("id" to "settings", "max_swipes" to 1)))
+        assertEquals(1, home.swipes())
+
+        val none = FakeDevice().apply { screen = "home" }
+        val error = assertFailsWith<pouledroid.domain.StepFailedException> {
+            StepExecutor(context(none)).execute(mapOf("scroll_to" to mapOf("id" to "settings", "max_swipes" to 0)))
+        }
+        assertContains(error.message!!, "after 0 swipes")
+        assertEquals(0, none.swipes())
+
+        val timedOut = FakeDevice().apply { screen = "home" }
+        assertFailsWith<pouledroid.domain.StepFailedException> {
+            StepExecutor(context(timedOut)).execute(mapOf("scroll_to" to mapOf("id" to "settings"), "timeout" to 0))
+        }
+        assertEquals(0, timedOut.swipes())
+    }
+
+    @Test
+    fun `assert_not_visible needs a readable screen`() = runTest {
+        val adb = UnreadableScreen(FakeDevice()).apply { readable = false }
+        val executor = StepExecutor(context(adb))
+        val error = assertFailsWith<pouledroid.domain.StepFailedException> {
+            executor.execute(mapOf("assert_not_visible" to "Anything", "timeout" to 0.05))
+        }
+        assertContains(error.message!!, "could not read the screen")
+        adb.readable = true
+        executor.execute(mapOf("assert_not_visible" to "Anything", "timeout" to 0.05))
+    }
+
+    @Test
+    fun `each failed run gets its own artifacts`() = runTest {
+        val dir = createTempDirectory("pouledroid-artifacts")
+        val journey = Journey.fromYaml("name: broken\nsteps:\n  - tap: {text: Nope, timeout: 0}\n")
+        repeat(2) { JourneyRunner(StepExecutor(context(FakeDevice())), dir).run(journey) }
+        assertEquals(2, dir.listDirectoryEntries("broken-*.txt").size)
+        assertEquals(2, dir.listDirectoryEntries("broken-*.jpg").size)
+    }
+
+    @Test
+    fun `a recorded coordinate tap keeps its modifiers`() = runTest {
+        val device = AdbDevice(FakeDevice().apply { screen = "login" })
+        val tap = recordable(mapOf("tap_xy" to listOf(540, 1075), "optional" to true, "timeout" to 3, "note" to "go"), device)
+        assertEquals(mapOf("tap" to mapOf("id" to "login", "exact" to true), "optional" to true, "timeout" to 3, "note" to "go"), tap)
+        val press = recordable(mapOf("long_press" to mapOf("at" to listOf(540, 1075), "duration_ms" to 900), "optional" to true), device)
+        assertEquals(mapOf("long_press" to mapOf("id" to "login", "exact" to true, "duration_ms" to 900), "optional" to true), press)
+    }
+
+    @Test
+    fun `saves replace the file atomically`() = runBlocking<Unit> {
+        val root = createTempDirectory("pouledroid-store")
+        val store = YamlJourneyStore(root)
+        val journeys = (1..20).map { n -> Journey("same", steps = List(n) { mapOf("press" to "back") }) }
+        journeys.map { j -> async(Dispatchers.IO) { store.save(j) } }.awaitAll()
+        assertTrue(store.get("same").steps.size in 1..20)
+        assertEquals(listOf("same.yaml"), root.listDirectoryEntries().map { it.name }, "no temporary files left")
+    }
+}

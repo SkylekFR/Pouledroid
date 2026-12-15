@@ -8,7 +8,10 @@ import pouledroid.domain.Node
 import pouledroid.domain.Selector
 import pouledroid.domain.StepFailedException
 
-/** What actions may use: the device, an APK installer, and helpers to find elements on screen. */
+/**
+ * What actions may use: the device, an APK installer, helpers to find elements on screen, and
+ * the server's policy ([allowShell]).
+ */
 class StepContext(
     val device: Device,
     val installer: ApkInstaller? = null,
@@ -16,19 +19,33 @@ class StepContext(
     val pollMillis: Long = 400,
     /** Pause after tapping a field before typing, and after a scroll swipe. */
     val settleMillis: Long = 400,
+    /** False when the server runs with `allow_shell: false`: shell steps then fail. */
+    val allowShell: Boolean = true,
 ) {
     /** The screen as last seen, to show in failure messages. */
     var lastNodes: List<Node> = emptyList()
         private set
 
-    suspend fun nodes(): List<Node> {
-        lastNodes = try {
+    /**
+     * This context, with shell steps refused unless [allowed]. It can only take the permission
+     * away, so whoever built the context cannot grant shell access a server config refuses.
+     */
+    fun restrictShell(allowed: Boolean): StepContext =
+        if (allowed || !allowShell) this else StepContext(device, installer, pollMillis, settleMillis, allowShell = false)
+
+    /** The elements on screen, or an empty list if the screen could not be read. */
+    suspend fun nodes(): List<Node> = readNodes() ?: emptyList()
+
+    /** The elements on screen, or null if the screen could not be read. */
+    private suspend fun readNodes(): List<Node>? {
+        val nodes = try {
             device.uiNodes()
         } catch (e: DeviceException) {
             // uiautomator fails while the screen animates ("could not get idle state"): look again later.
-            emptyList()
+            null
         }
-        return lastNodes
+        lastNodes = nodes ?: emptyList()
+        return nodes
     }
 
     /** Waits for an element to appear. */
@@ -43,12 +60,18 @@ class StepContext(
         }
     }
 
-    /** Waits for an element to disappear. */
+    /**
+     * Waits for an element to disappear. Only a screen that was read successfully counts:
+     * an emulator that cannot be read proves nothing about what it shows.
+     */
     suspend fun waitGone(selector: Selector, timeoutSeconds: Double) {
         val deadline = System.nanoTime() + (timeoutSeconds * 1e9).toLong()
-        while (selector.find(nodes()) != null) {
+        while (true) {
+            val nodes = readNodes()
+            if (nodes != null && selector.find(nodes) == null) return
             if (System.nanoTime() >= deadline) {
-                throw StepFailedException("element [${selector.describe()}] still visible after ${seconds(timeoutSeconds)}s")
+                val problem = if (nodes == null) "could not read the screen to check that it is gone" else "still visible"
+                throw StepFailedException("element [${selector.describe()}] $problem after ${seconds(timeoutSeconds)}s")
             }
             delay(pollMillis)
         }

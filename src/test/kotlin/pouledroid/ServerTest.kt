@@ -119,6 +119,43 @@ class ServerTest {
     }
 
     @Test
+    fun `browser uploads are refused before the body is read`() {
+        val upload = HttpRequest.newBuilder(URI("${server.url}/apks")).header("Authorization", "Bearer $TOKEN")
+            .header("Origin", "https://evil.example").POST(HttpRequest.BodyPublishers.ofByteArray(ByteArray(1024))).build()
+        assertEquals(403, HttpClient.newHttpClient().send(upload, HttpResponse.BodyHandlers.ofString()).statusCode())
+        val uploads = tmp.resolve("uploads")
+        assertTrue(!java.nio.file.Files.exists(uploads) || java.nio.file.Files.list(uploads).use { it.count() } == 0L)
+    }
+
+    @Test
+    fun `run --apk uploads a local APK even to a localhost server, unless files are shared`() = runBlocking<Unit> {
+        val apk = kotlin.io.path.createTempFile("local", ".apk")
+        java.nio.file.Files.write(apk, ByteArray(1000) { it.toByte() })
+        PouledroidClient.connect("${server.url}/mcp", TOKEN).use { client ->
+            val uploaded = pouledroid.cli.apkArgs(apk.toString(), client).getValue("apk_server_path")
+            assertTrue(uploaded.startsWith(tmp.resolve("uploads").toString()), uploaded)
+            assertEquals(mapOf("apk_server_path" to apk.toAbsolutePath().toString()), pouledroid.cli.apkArgs(apk.toString(), client, sharedFiles = true))
+        }
+    }
+
+    @Test
+    fun `missing or malformed arguments name the argument`() = runBlocking<Unit> {
+        TestClient.connect(server.url, token = TOKEN).use { c ->
+            val lease = c.call("acquire_device", mapOf("label" to "a")).json["lease_id"]!!.jsonPrimitive.content
+            val tap = c.call("tap", mapOf("lease_id" to lease, "y" to 10))
+            assertTrue(tap.isError)
+            assertEquals("x is required", tap.text)
+
+            val noHost = c.call("install_apk", mapOf("lease_id" to lease, "url" to "http:///app.apk"))
+            assertTrue(noHost.isError)
+            assertContains(noHost.text, "APK url has no host")
+            val spaces = c.call("install_apk", mapOf("lease_id" to lease, "url" to "http://host/my app.apk"))
+            assertTrue(spaces.isError)
+            assertContains(spaces.text, "not a valid URL")
+        }
+    }
+
+    @Test
     fun `file and network failures reach the agent with their reason`() = runBlocking<Unit> {
         TestClient.connect(server.url, token = TOKEN).use { c ->
             val lease = c.call("acquire_device", mapOf("label" to "a")).json["lease_id"]!!.jsonPrimitive.content

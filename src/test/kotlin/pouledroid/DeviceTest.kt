@@ -1,8 +1,15 @@
 package pouledroid
 
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import pouledroid.android.AdbDevice
 import pouledroid.android.inputTextArgument
+import pouledroid.android.runCommand
+import pouledroid.domain.DeviceException
 import pouledroid.domain.JourneyException
 import pouledroid.domain.ScreenSize
 import pouledroid.domain.Selector
@@ -15,6 +22,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class DeviceTest {
     @Test
@@ -90,6 +98,10 @@ class DeviceTest {
         assertEquals("66", keycode("66"))
         assertEquals("KEYCODE_CAMERA", keycode("keycode_camera"))
         assertFailsWith<JourneyException> { keycode("nope") }
+        // The keycode goes into a shell command: nothing but letters, digits and underscores.
+        for (bad in listOf("KEYCODE_BACK; id", "KEYCODE_BACK\$(id)", "KEYCODE_", "4 5", "٤")) {
+            assertFailsWith<JourneyException> { keycode(bad) }
+        }
     }
 
     @Test
@@ -123,5 +135,50 @@ class DeviceTest {
             listOf("input tap 1 2", "input swipe 1 2 3 4 100", "input text a%sb", "input keyevent KEYCODE_BACK"),
             adb.calls.map { it[1] },
         )
+    }
+
+    @Test
+    fun `each UI dump uses a fresh file that is removed after reading`() = runTest {
+        val adb = FakeAdb()
+        val device = AdbDevice(adb)
+        device.uiNodes()
+        device.uiNodes()
+        val (first, second) = adb.calls.map { it[1] }
+        val path = Regex("""uiautomator dump (\S+) """).find(first)!!.groupValues[1]
+        assertContains(first, "cat $path")
+        assertContains(first, "rm -f $path")
+        assertTrue(path !in second)
+    }
+
+    @Test
+    fun `malformed UI XML is a device error`() = runTest {
+        val adb = object : pouledroid.android.Adb {
+            override val serial = "emulator-5554"
+            override suspend fun run(vararg args: String, timeoutSeconds: Double) =
+                pouledroid.android.CommandResult(0, "<hierarchy rotation=\"0\"><node text=\"cut")
+        }
+        assertFailsWith<DeviceException> { AdbDevice(adb).uiNodes() }
+    }
+
+    @Test
+    fun `a cancelled command kills its program at once`() = runBlocking {
+        if (Platform.isWindows) return@runBlocking // uses sh
+        val marker = "pouledroid-cancel-test-${System.nanoTime()}"
+        val job = launch { runCommand(listOf("sh", "-c", "sleep 30 # $marker"), timeoutSeconds = 120.0) }
+        delay(500)
+        val started = System.nanoTime()
+        withTimeout(10_000) { job.cancelAndJoin() }
+        assertTrue(System.nanoTime() - started < 5_000_000_000L)
+        val stillRunning = ProcessHandle.allProcesses().anyMatch { process ->
+            process.isAlive && process.info().commandLine().map { marker in it }.orElse(false)
+        }
+        assertTrue(!stillRunning)
+    }
+
+    @Test
+    fun `a command that runs too long times out`() = runBlocking {
+        if (Platform.isWindows) return@runBlocking // uses sh
+        val error = assertFailsWith<DeviceException> { runCommand(listOf("sh", "-c", "sleep 30"), timeoutSeconds = 0.5) }
+        assertContains(error.message!!, "timed out")
     }
 }

@@ -4,12 +4,15 @@ import kotlinx.coroutines.test.runTest
 import pouledroid.android.Downloader
 import pouledroid.android.SdkCommandRunner
 import pouledroid.android.extractZip
+import pouledroid.android.httpDownload
+import pouledroid.android.sdkCommandRunner
 import pouledroid.domain.SetupException
 import pouledroid.setup.LocalOptions
 import pouledroid.setup.localSetup
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.io.path.Path
@@ -24,6 +27,7 @@ import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /** Stands in for sdkmanager/avdmanager, the download and the snapshot boot. */
@@ -173,6 +177,39 @@ class LocalSetupTest {
     }
 
     private fun systemImageName(api: Int, variant: String) = pouledroid.android.systemImage(api, variant)
+
+    @Test
+    fun `a hung SDK tool is stopped at the timeout`() {
+        if (Platform.isWindows) return // uses sh
+        // The tool keeps its output open while hanging, as a stuck sdkmanager would.
+        val runner = sdkCommandRunner(timeout = Duration.ofMillis(500))
+        val started = System.nanoTime()
+        val error = assertFailsWith<SetupException> {
+            runner.run(listOf("sh", "-c", "echo working; sleep 30"), System.getenv(), "", "sdkmanager")
+        }
+        assertContains(error.message!!, "timed out")
+        assertTrue(System.nanoTime() - started < 10_000_000_000L)
+    }
+
+    @Test
+    fun `SDK tool output is returned, and a failure reports it`() {
+        if (Platform.isWindows) return // uses sh
+        val runner = sdkCommandRunner(timeout = Duration.ofSeconds(30))
+        assertEquals("y\n", runner.run(listOf("sh", "-c", "read answer; echo \$answer"), System.getenv(), "y\n", "t"))
+        val error = assertFailsWith<SetupException> {
+            runner.run(listOf("sh", "-c", "echo broken; exit 3"), System.getenv(), "", "avdmanager")
+        }
+        assertContains(error.message!!, "broken")
+    }
+
+    @Test
+    fun `a download that cannot connect is a setup error`() {
+        val port = ServerSocket(0).use { it.localPort } // nothing listens there any more
+        val error = assertFailsWith<SetupException> {
+            httpDownload.download("http://127.0.0.1:$port/tools.zip", createTempDirectory() / "tools.zip")
+        }
+        assertContains(error.message!!, "cannot download")
+    }
 
     @Test
     fun `programs extracted from a zip are executable`() {

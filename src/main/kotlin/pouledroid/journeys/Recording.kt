@@ -38,5 +38,7 @@ suspend fun recordable(step: Step, device: Device): Step {
     } catch (e: DeviceException) {
         null
     } ?: return step
-    return if (action == "tap_xy") mapOf("tap" to selector.toData()) else mapOf("long_press" to selector.toData() + extra)
+    val replaced = if (action == "tap_xy") "tap" to selector.toData() else "long_press" to selector.toData() + extra
+    // Keep the step's modifiers (timeout, optional, note): the replay must behave like the live step.
+    return mapOf(replaced) + step.filterKeys { it != action }
 }

@@ -3,10 +3,11 @@ package pouledroid.android
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.future.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import pouledroid.domain.DeviceException
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 /** What a finished command printed, and its exit code. */
 class CommandResult(val exitCode: Int, val stdout: ByteArray, val stderr: ByteArray = ByteArray(0)) {
@@ -27,7 +28,8 @@ class CommandResult(val exitCode: Int, val stdout: ByteArray, val stderr: ByteAr
 
 /**
  * Runs a program and waits for it, at most [timeoutSeconds]. Never blocks a coroutine
- * thread: the process is watched on the IO dispatcher.
+ * thread: the process is watched on the IO dispatcher. If the calling coroutine is cancelled,
+ * or the timeout passes, the program and its children are killed straight away.
  */
 suspend fun runCommand(
     command: List<String>,
@@ -46,13 +48,25 @@ suspend fun runCommand(
         // Read both outputs at the same time, or a chatty program could block on a full pipe.
         val stdout = async(Dispatchers.IO) { process.inputStream.readBytes() }
         val stderr = async(Dispatchers.IO) { process.errorStream.readBytes() }
-        if (!process.waitFor((timeoutSeconds * 1000).toLong(), TimeUnit.MILLISECONDS)) {
-            process.descendants().forEach { it.destroyForcibly() }
-            process.destroyForcibly()
-            throw DeviceException("timed out after ${timeoutSeconds.toInt()}s: ${command.take(6).joinToString(" ")}")
+        try {
+            // Suspends (instead of blocking in waitFor), so cancellation is seen at once.
+            withTimeoutOrNull((timeoutSeconds * 1000).toLong()) { process.onExit().await() }
+                ?: throw DeviceException("timed out after ${timeoutSeconds.toInt()}s: ${command.take(6).joinToString(" ")}")
+            CommandResult(process.exitValue(), stdout.await(), stderr.await())
+        } catch (e: Throwable) {
+            // Timed out or cancelled. Killing the program ends the two reads above, which this scope waits for.
+            kill(process)
+            throw e
         }
-        CommandResult(process.exitValue(), stdout.await(), stderr.await())
     }
+}
+
+/** Kills a program and the programs it started, and closes its pipes. */
+private fun kill(process: Process) {
+    process.descendants().forEach { it.destroyForcibly() }
+    process.destroyForcibly()
+    runCatching { process.inputStream.close() }
+    runCatching { process.errorStream.close() }
 }
 
 /** Quotes a word for the Android shell, like Python's shlex.quote. */

@@ -1,5 +1,6 @@
 package pouledroid
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonPrimitive
@@ -215,6 +216,7 @@ class JourneyToolsTest {
                 assertContains(check.text, "ok")
                 assertContains(check.text, "recorded")
                 val failing = c.call("run_step", lease + mapOf("step" to "assert_visible: {text: Nope, timeout: 0}"))
+                assertTrue(failing.isError, "a failed step is an MCP error")
                 assertContains(failing.text, "FAIL")
                 assertContains(failing.text, "not recorded")
                 val saved = c.call("stop_recording", lease + mapOf("params" to mapOf("email" to "rec@x.io")))
@@ -269,6 +271,88 @@ class JourneyToolsTest {
                 assertContains(tools.getValue("run_step"), "scroll_to")
                 assertContains(tools.getValue("save_journey"), "assert_not_visible")
                 assertTrue(tools.values.all { it.isNotBlank() })
+            }
+        }
+    }
+
+    @Test
+    fun `a failed journey is an MCP error with its screenshot, and sets the screenshot scale`() = runBlocking<Unit> {
+        YamlJourneyStore(config.journeysPath).save(Journey.fromYaml("name: broken\nsteps:\n  - launch: $APP\n  - tap: {text: Nope, timeout: 0}\n"))
+        TestServer(config, fakeDevices()).use { server ->
+            TestClient.connect(server.url).use { c ->
+                val id = c.call("acquire_device").json["lease_id"]!!.jsonPrimitive.content
+                assertEquals(1.0, server.app.sessions.get(id).screenshotScale)
+                val run = c.call("run_journey", mapOf("lease_id" to id, "name" to "broken"))
+                assertTrue(run.isError, run.text)
+                assertTrue(run.hasImage)
+                assertContains(run.text, "FAIL broken")
+                assertContains(run.text, "Nope")
+                assertEquals(0.4, server.app.sessions.get(id).screenshotScale) // 960 / 2400
+            }
+        }
+    }
+
+    @Test
+    fun `a failed save keeps the recording`() = runBlocking<Unit> {
+        TestServer(config, fakeDevices()).use { server ->
+            val session = server.app.sessions.open("a", 1.0)
+            session.startRecording("rec")
+            session.perform(mapOf("press" to "back"))
+            assertFailsWith<java.io.IOException> { session.stopRecording { throw java.io.IOException("read-only folder") } }
+            assertEquals(1, session.recording?.steps?.size)
+            assertEquals(1, session.stopRecording { it.steps.size })
+            assertNull(session.recording)
+        }
+    }
+
+    @Test
+    fun `journey names are machine-readable, whatever the descriptions say`() = runBlocking<Unit> {
+        val store = YamlJourneyStore(config.journeysPath)
+        store.save(Journey.fromYaml("name: login\ndescription: |\n  Sign in\n  backend: staging\nsteps:\n  - press: back\n"))
+        TestServer(config, fakeDevices()).use { server ->
+            TestClient.connect(server.url).use { c ->
+                assertEquals("login: 1 steps - Sign in backend: staging", c.call("list_journeys").text)
+            }
+            PouledroidClient.connect("${server.url}/mcp").use { assertEquals(listOf("login"), it.journeyNames()) }
+        }
+    }
+
+    @Test
+    fun `release_device follows reset_on_release`() = runBlocking<Unit> {
+        val backend = fakeDevices()
+        TestServer(config.copy(maxEmulators = "1", resetOnRelease = false), backend).use { server ->
+            TestClient.connect(server.url).use { c ->
+                val id = c.call("acquire_device").json["lease_id"]!!.jsonPrimitive.content
+                assertFalse(c.call("release_device", mapOf("lease_id" to id)).isError)
+                val again = c.call("acquire_device").json["lease_id"]!!.jsonPrimitive.content
+                assertEquals(0, backend.resets)
+                c.call("release_device", mapOf("lease_id" to again, "reset" to true))
+                delay(100)
+                assertEquals(1, backend.resets)
+            }
+        }
+    }
+
+    @Test
+    fun `test plans get a reset device even after a release without reset`() = runBlocking<Unit> {
+        val backend = fakeDevices()
+        TestServer(config.copy(maxEmulators = "1"), backend).use { server ->
+            server.app.sessions.close(server.app.sessions.open("agent", 1.0).leaseId, reset = false)
+            assertEquals(0, backend.resets)
+            val device = server.app.sessions.lease("test plan", 1.0)
+            assertEquals(1, backend.resets)
+            server.app.sessions.giveBack(device.leaseId)
+        }
+    }
+
+    @Test
+    fun `a session's lease does not expire while it works`() = runBlocking<Unit> {
+        TestServer(config.copy(maxEmulators = "1", leaseTtlSeconds = 0), fakeDevices()).use { server ->
+            val session = server.app.sessions.open("a", 1.0)
+            session.keepAlive {
+                delay(10)
+                server.pool.reapOnce()
+                server.app.sessions.get(session.leaseId) // still valid
             }
         }
     }

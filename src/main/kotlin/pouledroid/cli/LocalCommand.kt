@@ -11,11 +11,21 @@ import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.path
 import kotlinx.coroutines.runBlocking
+import pouledroid.Config
 import pouledroid.Platform
 import pouledroid.domain.PouledroidException
 import pouledroid.EmulatorProfile
 import pouledroid.setup.LocalOptions
 import pouledroid.setup.localSetup
+import java.nio.file.Path
+import kotlin.io.path.Path
+
+/**
+ * Where `pouledroid local` keeps its config: --config, else \$POULEDROID_CONFIG, else
+ * ~/.pouledroid/config.toml. Unlike [Config.defaultPath], never the server install's file.
+ */
+fun localConfigPath(configFile: Path?, env: (String) -> String? = Platform::env): Path =
+    configFile ?: env("POULEDROID_CONFIG")?.let { Path(it) } ?: Config.localConfigPath
 
 /** `pouledroid local`: set up on the first run, then serve the pool on this machine. */
 class LocalCommand : CliktCommand(name = "local") {
@@ -42,7 +52,7 @@ class LocalCommand : CliktCommand(name = "local") {
     override fun run() {
         val options = LocalOptions(EmulatorProfile.of(profile), api, variant, memory, max, warm, port, showWindows, sdk, reconfigure)
         val config = try {
-            runBlocking { localSetup(options, configPath = global.configFile ?: (Platform.localDir.resolve("config.toml"))) }
+            runBlocking { localSetup(options, configPath = localConfigPath(global.configFile)) }
         } catch (e: PouledroidException) {
             System.err.println("error: ${e.message}")
             throw ProgramResult(1)
