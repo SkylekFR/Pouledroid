@@ -215,7 +215,11 @@ object Press : Action("press", "press a key: back, home, enter, ... or KEYCODE_*
     override suspend fun run(context: StepContext, arg: Any?, timeoutSeconds: Double) = context.device.pressKey(arg.toString())
 }
 
-object Swipe : Action("swipe", "{direction: up|down|left|right} (finger direction) or {from: [x,y], to: [x,y]}, duration_ms") {
+object Swipe : Action(
+    "swipe",
+    "{direction: up|down|left|right} (finger direction), optionally {within: selector} to swipe inside that element; " +
+        "or {from: [x,y], to: [x,y]}; duration_ms",
+) {
     override fun validate(arg: Any?, where: String) {
         val options = arg.asMap()
         if (options == null || !("direction" in options || ("from" in options && "to" in options))) {
@@ -224,14 +228,17 @@ object Swipe : Action("swipe", "{direction: up|down|left|right} (finger directio
         if ("from" in options) {
             point(options["from"], where, "swipe from")
             point(options["to"], where, "swipe to")
+            if ("within" in options) throw JourneyException("$where: swipe within only goes with a direction, not with from/to")
         }
+        if ("within" in options) Selector.parse(options["within"], "$where: swipe within")
     }
 
     override suspend fun run(context: StepContext, arg: Any?, timeoutSeconds: Double) {
         val options = arg.asMap()!!
         val durationMs = options.int("duration_ms", 300)
         if ("direction" in options) {
-            context.swipe(options["direction"].toString(), durationMs)
+            val within = options["within"]?.let { context.find(Selector.parse(it, "swipe within"), timeoutSeconds).bounds }
+            context.swipe(options["direction"].toString(), durationMs, within)
         } else {
             val (x1, y1) = point(options["from"], "step", "from")
             val (x2, y2) = point(options["to"], "step", "to")
@@ -241,9 +248,16 @@ object Swipe : Action("swipe", "{direction: up|down|left|right} (finger directio
 }
 
 object ScrollTo : SelectorAction(
-    "scroll_to", "swipe until an element is visible: selector, plus direction (default down) and max_swipes",
-    defaultTimeoutSeconds = 30.0, extraKeys = setOf("direction", "max_swipes"),
+    "scroll_to",
+    "swipe until an element is visible: selector, plus direction (default down), max_swipes, " +
+        "and within: selector to swipe inside that element",
+    defaultTimeoutSeconds = 30.0, extraKeys = setOf("direction", "max_swipes", "within"),
 ) {
+    override fun validate(arg: Any?, where: String) {
+        super.validate(arg, where)
+        arg.asMap()?.get("within")?.let { Selector.parse(it, "$where: scroll_to within") }
+    }
+
     override suspend fun run(context: StepContext, arg: Any?, timeoutSeconds: Double) {
         val selector = selector(arg)
         val options = arg.asMap() ?: emptyMap<String, Any>()
@@ -254,9 +268,10 @@ object ScrollTo : SelectorAction(
         val maxSwipes = options.int("max_swipes", 10)
         val deadline = System.nanoTime() + (timeoutSeconds * 1e9).toLong()
         if (selector.find(context.nodes()) != null) return
+        val within = options["within"]?.let { context.find(Selector.parse(it, "scroll_to within"), timeoutSeconds).bounds }
         var swipes = 0
         while (swipes < maxSwipes && System.nanoTime() < deadline) {
-            context.swipe(finger)
+            context.swipe(finger, within = within)
             swipes++
             delay(context.settleMillis)
             if (selector.find(context.nodes()) != null) return

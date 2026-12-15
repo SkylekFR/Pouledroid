@@ -117,6 +117,45 @@ class JourneyEngineTest {
     }
 
     @Test
+    fun `direction swipes avoid the screen's bars, and within keeps them inside an element`() = runTest {
+        // The fake screen is 1080x2400.
+        val device = FakeDevice().apply { screen = "login" }
+        val executor = StepExecutor(context(device))
+        executor.execute(mapOf("swipe" to mapOf("direction" to "up")))
+        executor.execute(mapOf("swipe" to mapOf("direction" to "down")))
+        executor.execute(mapOf("swipe" to mapOf("direction" to "left")))
+        // The email field is [100,600][980,720].
+        executor.execute(mapOf("swipe" to mapOf("direction" to "up", "within" to mapOf("id" to "email"))))
+        executor.execute(mapOf("swipe" to mapOf("direction" to "right", "within" to "Sign in", "duration_ms" to 100)))
+        // Explicit coordinates are used as given.
+        executor.execute(mapOf("swipe" to mapOf("from" to listOf(1, 2), "to" to listOf(3, 4))))
+        assertEquals(
+            listOf(
+                "input swipe 540 1560 540 720 300", // 65% -> 30% of the height
+                "input swipe 540 720 540 1560 300",
+                "input swipe 810 1200 270 1200 300", // 75% -> 25% of the width
+                "input swipe 540 696 540 624 300", // 80% -> 20% of the field
+                "input swipe 276 1075 804 1075 100", // the "Sign in" button is [100,1000][980,1150]
+                "input swipe 1 2 3 4 300",
+            ),
+            device.log.filter { it.startsWith("input swipe") },
+        )
+
+        val missing = assertFailsWith<pouledroid.domain.StepFailedException> {
+            executor.execute(mapOf("swipe" to mapOf("direction" to "up", "within" to mapOf("id" to "nope")), "timeout" to 0))
+        }
+        assertContains(missing.message!!, "id='nope'")
+    }
+
+    @Test
+    fun `scroll_to can swipe inside an element`() = runTest {
+        val home = FakeDevice().apply { screen = "home" }
+        // The greeting is [100,300][980,400].
+        StepExecutor(context(home)).execute(mapOf("scroll_to" to mapOf("id" to "settings", "within" to mapOf("id" to "greeting"))))
+        assertEquals(listOf("input swipe 540 380 540 320 300"), home.log.filter { it.startsWith("input swipe") })
+    }
+
+    @Test
     fun `scroll_to swipes at most max_swipes times and looks after each swipe`() = runTest {
         val home = FakeDevice().apply { screen = "home" }
         val executor = StepExecutor(context(home))

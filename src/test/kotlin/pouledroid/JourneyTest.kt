@@ -79,6 +79,9 @@ class JourneyFormatTest {
             "name: x\nsteps:\n  - press: banana" to "unknown key",
             "name: ../etc\nsteps:\n  - press: back" to "invalid journey name",
             "name: x\nsteps:\n  - swipe: {}" to "swipe takes",
+            "name: x\nsteps:\n  - swipe: {direction: up, within: {colour: red}}" to "swipe within",
+            "name: x\nsteps:\n  - swipe: {from: [1, 2], to: [3, 4], within: OK}" to "only goes with a direction",
+            "name: x\nsteps:\n  - scroll_to: {text: OK, within: {}}" to "scroll_to within",
             "- just a list" to "mapping",
             "name: x\nsteps: [tap: OK" to "invalid YAML",
         )

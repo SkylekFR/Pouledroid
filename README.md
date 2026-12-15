@@ -174,8 +174,8 @@ pouledroid run login checkout --param email=ci@example.com --server http://emu-b
 | `tap: Sign in` or `{text / id / desc, exact, index}` | Wait for an element, then tap its center |
 | `type: text` or `{text, into: selector, submit}` | Type, optionally into a field first |
 | `press: back` | Key: back, home, enter, … or `KEYCODE_*` |
-| `swipe: {direction: up}` or `{from: [x,y], to: [x,y]}` | Swipe (direction = finger movement) |
-| `scroll_to: {text: Settings, direction: down}` | Swipe until the element shows up |
+| `swipe: {direction: up}` or `{from: [x,y], to: [x,y]}` | Swipe (direction = finger movement). A direction swipes across the middle of the screen (65% to 30% of its height for up), clear of app bars and sticky footers; add `within: {id: terms}` to swipe inside that element instead |
+| `scroll_to: {text: Settings, direction: down}` | Swipe until the element shows up; also takes `within: <selector>` and `max_swipes` |
 | `wait_for`, `assert_visible`, `assert_not_visible` | Wait for, or check, elements |
 | `long_press`, `tap_xy`, `stop`, `open_url`, `install`, `shell`, `sleep` | The rest |
 
