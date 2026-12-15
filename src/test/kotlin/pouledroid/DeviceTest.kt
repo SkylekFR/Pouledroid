@@ -1,6 +1,9 @@
 package pouledroid
 
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -16,10 +19,12 @@ import pouledroid.domain.Selector
 import pouledroid.domain.keycode
 import pouledroid.domain.normalizeSpaces
 import pouledroid.domain.parseUiXml
+import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.ImageIO
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -133,6 +138,39 @@ class DeviceTest {
         val image = ImageIO.read(shot.jpeg.inputStream())
         assertEquals(540 to 1200, image.width to image.height)
         assertEquals(ScreenSize(720, 1600), device.screenSize())
+    }
+
+    @Test
+    fun `concurrent screenshots are captured one at a time across devices`() = runBlocking {
+        val active = AtomicInteger()
+        val peak = AtomicInteger()
+        val entered = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        val png = pngImage(20, 40)
+        val adb = object : pouledroid.android.Adb {
+            override val serial = "emulator-5554"
+            override suspend fun run(vararg args: String, timeoutSeconds: Double): pouledroid.android.CommandResult {
+                val count = active.incrementAndGet()
+                peak.updateAndGet { maxOf(it, count) }
+                try {
+                    entered.complete(Unit)
+                    proceed.await()
+                    return pouledroid.android.CommandResult(0, png)
+                } finally {
+                    active.decrementAndGet()
+                }
+            }
+        }
+
+        val first = async { AdbDevice(adb).screenshot(20) }
+        entered.await()
+        val second = async(start = CoroutineStart.UNDISPATCHED) { AdbDevice(adb).screenshot(20) }
+        assertFalse(second.isCompleted)
+        assertEquals(1, active.get())
+        proceed.complete(Unit)
+        first.await()
+        second.await()
+        assertEquals(1, peak.get())
     }
 
     @Test

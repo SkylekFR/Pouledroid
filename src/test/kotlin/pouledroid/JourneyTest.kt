@@ -137,7 +137,7 @@ class JourneyReplayTest {
     }
 
     @Test
-    fun `a failure reports the step and the screen`() = runTest {
+    fun `a failure reports the step and the screen`() = runBlocking {
         val journey = Journey.fromYaml(LOGIN)
         val broken = journey.copy(steps = journey.steps.toMutableList().also { it[2] = mapOf("tap" to "Log in", "timeout" to 0.05) })
         val result = runner(FakeDevice()).run(broken) // the button is called "Sign in"
