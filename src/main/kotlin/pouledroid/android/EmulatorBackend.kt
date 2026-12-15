@@ -115,9 +115,9 @@ class EmulatorBackend(private val config: Config) : Backend {
 
     override fun isAlive(instance: Instance) = instance.process?.isAlive == true
 
-    override suspend fun stop(instance: Instance) {
-        val process = instance.process ?: return
-        if (!process.isAlive) return
+    override suspend fun stop(instance: Instance): Unit = withContext(kotlinx.coroutines.NonCancellable) {
+        val process = instance.process ?: return@withContext
+        if (!process.isAlive) return@withContext
         try {
             adb(instance).emu("kill", timeoutSeconds = 15.0)
         } catch (e: DeviceException) {
