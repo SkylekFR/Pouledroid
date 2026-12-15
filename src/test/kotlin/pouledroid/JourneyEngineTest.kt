@@ -89,6 +89,60 @@ class JourneyEngineTest {
     }
 
     @Test
+    fun `resolved timeout swipe and scroll values are preflighted before device steps`() = runTest {
+        val invalidJourneys = listOf(
+            Journey("bad_timeout", params = mapOf("value" to "soon"), steps = listOf(
+                mapOf("launch" to APP),
+                mapOf("press" to "back", "timeout" to "{{value}}"),
+            )),
+            Journey("negative_timeout", steps = listOf(
+                mapOf("launch" to APP),
+                mapOf("press" to "back", "timeout" to -1),
+            )),
+            Journey("bad_nested_timeout", params = mapOf("value" to "soon"), steps = listOf(
+                mapOf("launch" to APP),
+                mapOf("tap" to mapOf("text" to "OK", "timeout" to "{{value}}")),
+            )),
+            Journey("bad_swipe_direction", params = mapOf("value" to "diagonal"), steps = listOf(
+                mapOf("launch" to APP),
+                mapOf("swipe" to mapOf("direction" to "{{value}}")),
+            )),
+            Journey("bad_scroll_direction", params = mapOf("value" to "diagonal"), steps = listOf(
+                mapOf("launch" to APP),
+                mapOf("scroll_to" to mapOf("id" to "settings", "direction" to "{{value}}")),
+            )),
+            Journey("bad_swipe_duration", params = mapOf("value" to "soon"), steps = listOf(
+                mapOf("launch" to APP),
+                mapOf("swipe" to mapOf("from" to listOf(1, 2), "to" to listOf(3, 4), "duration_ms" to "{{value}}")),
+            )),
+            Journey("bad_scroll_count", params = mapOf("value" to "many"), steps = listOf(
+                mapOf("launch" to APP),
+                mapOf("scroll_to" to mapOf("id" to "settings", "max_swipes" to "{{value}}")),
+            )),
+        )
+
+        for (journey in invalidJourneys) {
+            val device = FakeDevice()
+            assertFailsWith<JourneyException>(journey.name) {
+                JourneyRunner(StepExecutor(context(device))).run(journey)
+            }
+            assertTrue(device.log.isEmpty(), "${journey.name}: no device step should run")
+        }
+
+        assertEquals(
+            listOf(mapOf("press" to "back", "timeout" to 0)),
+            Journey("zero_timeout", steps = listOf(mapOf("press" to "back", "timeout" to 0))).validatedSteps(),
+        )
+        assertEquals(
+            listOf(mapOf("tap" to mapOf("text" to "OK", "timeout" to "ignored"), "timeout" to 0)),
+            Journey("timeout_override", steps = listOf(mapOf(
+                "tap" to mapOf("text" to "OK", "timeout" to "ignored"),
+                "timeout" to 0,
+            ))).validatedSteps(),
+        )
+    }
+
+    @Test
     fun `a single step can be written in block style`() {
         val expected = listOf(mapOf("tap" to mapOf("text" to "Sign in")))
         assertEquals(expected, Journey.singleStep("tap:\n  text: Sign in").steps)
@@ -239,6 +293,23 @@ class JourneyEngineTest {
         val error = assertFailsWith<StepFailedException> { executor.execute(mapOf("sleep" to 30, "timeout" to 1)) }
         assertContains(error.message!!, "1s timeout")
         executor.execute(mapOf("sleep" to 30)) // no timeout given: the sleep is what was asked for
+    }
+
+    @Test
+    fun `call timeout overrides step and selector timeouts but must itself be valid`() = runTest {
+        val device = FakeDevice()
+        val executor = StepExecutor(context(device))
+        executor.execute(mapOf("press" to "back", "timeout" to "invalid"), timeoutSeconds = 0.0)
+        executor.execute(mapOf("tap" to mapOf("text" to "Phone", "timeout" to "invalid")), timeoutSeconds = 1.0)
+
+        val before = device.log.toList()
+        for (invalid in listOf(-1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertFailsWith<JourneyException> {
+                executor.execute(mapOf("press" to "back", "timeout" to 1), timeoutSeconds = invalid)
+            }
+        }
+        assertEquals(before, device.log)
+        assertFailsWith<JourneyException> { executor.execute(mapOf("press" to "back", "timeout" to "invalid")) }
     }
 
     @Test

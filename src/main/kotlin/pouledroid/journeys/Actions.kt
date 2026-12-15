@@ -62,7 +62,7 @@ object Actions {
      * With [allowPlaceholders], an action argument holding a `{{placeholder}}` gets only the
      * structural checks: its value is checked once substituted.
      */
-    fun validate(step: Any?, number: Int = 0, allowPlaceholders: Boolean = false) {
+    fun validate(step: Any?, number: Int = 0, allowPlaceholders: Boolean = false, timeoutOverride: Double? = null) {
         val where = if (number > 0) "step $number" else "step"
         if (step !is Map<*, *>) throw JourneyException("$where: must be a mapping like {tap: {text: OK}}, got ${show(step)}")
         val keys = step.keys.map { it.toString() }
@@ -71,6 +71,8 @@ object Actions {
         val actions = keys.filter { it in byName }
         if (actions.size != 1) throw JourneyException("$where: needs exactly one action, found ${actions.ifEmpty { "none" }}")
         val arg = step[actions[0]]
+        val effectiveTimeout = timeoutOverride ?: step["timeout"] ?: arg.asMap()?.get("timeout")
+        effectiveTimeout?.let { validateTimeout(it, where, allowPlaceholders) }
         if (allowPlaceholders && hasPlaceholder(arg)) return
         byName.getValue(actions[0]).validate(arg, where)
     }
@@ -84,6 +86,14 @@ private fun Map<*, *>.flag(key: String) = this[key] == true
 
 private fun Map<*, *>.int(key: String, default: Int): Int =
     this[key]?.let { it.toString().toDoubleOrNull()?.toInt() ?: throw JourneyException("$key must be a number, got ${show(it)}") } ?: default
+
+private fun validateTimeout(value: Any?, where: String, allowPlaceholders: Boolean) {
+    if (allowPlaceholders && hasPlaceholder(value)) return
+    val seconds = value?.toString()?.toDoubleOrNull()
+    if (seconds == null || !seconds.isFinite() || seconds < 0) {
+        throw JourneyException("$where: timeout must be a non-negative number of seconds, got ${show(value)}")
+    }
+}
 
 /** Reads `[x, y]`. */
 private fun point(value: Any?, where: String, what: String): Pair<Int, Int> {
@@ -154,6 +164,7 @@ object LongPress : SelectorAction(
     extraKeys = setOf("duration_ms"),
 ) {
     override fun validate(arg: Any?, where: String) {
+        arg.asMap()?.int("duration_ms", 800)
         val at = arg.asMap()?.get("at")
         if (at != null) point(at, where, "long_press at") else super.validate(arg, where)
     }
@@ -228,6 +239,10 @@ object Swipe : Action(
         if (options == null || !("direction" in options || ("from" in options && "to" in options))) {
             throw JourneyException("$where: swipe takes {direction} or {from, to}")
         }
+        options.int("duration_ms", 300)
+        if ("direction" in options && options["direction"].toString() !in setOf("up", "down", "left", "right")) {
+            throw JourneyException("$where: unknown swipe direction '${options["direction"]}'; use up, down, left or right")
+        }
         if ("from" in options) {
             point(options["from"], where, "swipe from")
             point(options["to"], where, "swipe to")
@@ -258,7 +273,15 @@ object ScrollTo : SelectorAction(
 ) {
     override fun validate(arg: Any?, where: String) {
         super.validate(arg, where)
-        arg.asMap()?.get("within")?.let { Selector.parse(it, "$where: scroll_to within") }
+        arg.asMap()?.let { options ->
+            options["within"]?.let { Selector.parse(it, "$where: scroll_to within") }
+            options["direction"]?.let {
+                if (it.toString() !in setOf("up", "down", "left", "right")) {
+                    throw JourneyException("$where: unknown scroll direction '${it}'; use up, down, left or right")
+                }
+            }
+            options.int("max_swipes", 10)
+        }
     }
 
     override suspend fun run(context: StepContext, arg: Any?, timeoutSeconds: Double) {

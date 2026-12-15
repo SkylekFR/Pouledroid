@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import pouledroid.domain.JourneyException
 import pouledroid.domain.LeaseException
 import pouledroid.journeys.Journey
 import java.util.Base64
@@ -42,6 +43,34 @@ class SessionTest {
                 ),
                 steps,
             )
+        }
+    }
+
+    @Test
+    fun `call timeout overrides invalid step timeouts and records replayable steps`() = runBlocking<Unit> {
+        TestServer(config).use { server ->
+            val session = server.app.sessions.open("a", 1.0)
+            session.perform(mapOf("press" to "back", "timeout" to "invalid"), timeoutSeconds = 1.0)
+            session.startRecording("rec")
+            session.perform(mapOf("press" to "back", "timeout" to "invalid"), timeoutSeconds = 0.0)
+            session.perform(mapOf("press" to "back", "timeout" to Double.POSITIVE_INFINITY), timeoutSeconds = 1.0)
+            session.perform(
+                mapOf("tap" to mapOf("text" to "Sign in", "timeout" to "invalid")),
+                timeoutSeconds = 1.0,
+            )
+            assertFailsWith<JourneyException> {
+                session.perform(mapOf("press" to "back", "timeout" to 1), timeoutSeconds = Double.NaN)
+            }
+            val journey = session.stopRecording { it }
+            assertEquals(
+                listOf(
+                    mapOf("press" to "back", "timeout" to 0.0),
+                    mapOf("press" to "back", "timeout" to 1.0),
+                    mapOf("tap" to mapOf("text" to "Sign in", "timeout" to "invalid"), "timeout" to 1.0),
+                ),
+                journey.steps,
+            )
+            assertEquals(journey.steps, journey.validatedSteps())
         }
     }
 

@@ -4,6 +4,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonPrimitive
+import pouledroid.ApkSource
 import pouledroid.android.AdbDevice
 import pouledroid.cli.runCli
 import pouledroid.domain.JourneyException
@@ -22,6 +23,7 @@ import pouledroid.journeys.substitute
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.io.path.Path
 import kotlin.io.path.createTempDirectory
@@ -451,6 +453,32 @@ class JourneyToolsTest {
             assertContains(plan.text(), "1/2 passed")
             // An unknown name is still refused up front.
             assertFailsWith<JourneyException> { server.app.plans.run(listOf("login", "nope")) }
+        }
+    }
+
+    @Test
+    fun `a plan preflights resolved parameters before installing its APK and reports each journey`() = runBlocking<Unit> {
+        val devices = CopyOnWriteArrayList<FakeDevice>()
+        val backend = FakeBackend(adbFactory = { FakeDevice(it.serial).also(devices::add) })
+        TestServer(config.copy(maxEmulators = "1"), backend).use { server ->
+            server.app.store.save(Journey.fromYaml(
+                "name: bad\nparams:\n  direction: up\nsteps:\n  - launch: $APP\n  - swipe: {direction: \"{{direction}}\"}\n",
+            ))
+            server.app.store.save(Journey.fromYaml("name: good\nsteps:\n  - press: back\n"))
+
+            val plan = server.app.plans.run(
+                listOf("bad", "good"),
+                params = mapOf("direction" to "diagonal"),
+                apk = ApkSource.Upload("YQ=="),
+                parallel = 1,
+            )
+
+            assertEquals(listOf("bad", "good"), plan.entries.map { it.journey })
+            assertFalse(plan.entries[0].ok)
+            assertContains(plan.entries[0].error, "unknown swipe direction")
+            assertTrue(plan.entries[1].ok, plan.text())
+            assertEquals(1, devices.flatMap { it.installed }.size, "only the valid journey installs the APK")
+            assertEquals(listOf("bad", "good"), plan.report().results.map { it.journey })
         }
     }
 }
