@@ -167,6 +167,47 @@ class LocalSetupTest {
     }
 
     @Test
+    fun `auto sizing uses the RAM available, not the total`() {
+        // 24 GB Mac with Android Studio and an emulator running: about 9.1 GB left.
+        val sizing = autoSizing(memoryMb = 2048, reserveMb = 2048, cores = 2, availableMb = 9318, cpuCount = 8)
+        assertEquals(2, sizing.capacity) // (9318 - 2048) / 2648
+        assertEquals("auto: 2 emulators (9.1 GB available, 2 GB reserved, 2.6 GB each)", sizing.summary)
+        // Less than the reserve still allows one emulator.
+        assertEquals(1, autoSizing(2048, 6144, 2, availableMb = 4000, cpuCount = 8).capacity)
+        // Plenty of RAM: the CPU, then adb's limit of 16, bound it.
+        val cpuBound = autoSizing(2048, 2048, 2, availableMb = 200_000, cpuCount = 4)
+        assertEquals(4, cpuBound.capacity)
+        assertContains(cpuBound.summary, "limited by CPU")
+        assertEquals(ADB_AUTODISCOVER_MAX, autoSizing(2048, 2048, 2, availableMb = 200_000, cpuCount = 64).capacity)
+    }
+
+    @Test
+    fun `available RAM is read from meminfo and vm_stat`() {
+        val meminfo = "MemTotal:       32768000 kB\nMemFree:         1024000 kB\nMemAvailable:    9318400 kB\n"
+        assertEquals(9100, Platform.memAvailableMb(meminfo))
+        assertEquals(null, Platform.memAvailableMb("MemTotal: 1 kB\n"))
+        val vmStat = """
+            Mach Virtual Memory Statistics: (page size of 16384 bytes)
+            Pages free:                               12800.
+            Pages active:                            500000.
+            Pages inactive:                          102400.
+            Pages speculative:                         6400.
+            Pages throttled:                              0.
+        """.trimIndent()
+        assertEquals((12800L + 102400 + 6400) * 16384 / (1024 * 1024), Platform.vmStatAvailableMb(vmStat))
+        assertEquals(null, Platform.vmStatAvailableMb("garbage"))
+        val available = Platform.availableRamMb()
+        assertTrue(available in 1..Platform.totalRamMb())
+    }
+
+    @Test
+    fun `the capacity summary says where the number comes from`() {
+        assertEquals("3 emulators (max_emulators = 3)", Config(maxEmulators = "3").capacitySummary())
+        val auto = Config(maxEmulators = "auto")
+        assertContains(auto.capacitySummary(), "auto: ${auto.capacity()} emulators (")
+    }
+
+    @Test
     fun `a server config written by install_sh still loads`() {
         val file = Files.createTempFile("config", ".toml")
         file.writeText("host = \"0.0.0.0\"\ntoken = \"t\"\nmax_emulators = \"auto\"\nmin_warm = 1\nextra_args = [\"-no-metrics\", \"-no-snapshot\"]\n")
