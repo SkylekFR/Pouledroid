@@ -48,6 +48,7 @@ suspend fun runCommand(
     environment: Map<String, String>? = null,
     maxOutputBytes: Int = MAX_OUTPUT_BYTES,
 ): CommandResult = withContext(Dispatchers.IO) {
+    System.setProperty("jdk.lang.Process.allowAmbiguousCommands", "false")
     val builder = ProcessBuilder(command).redirectInput(ProcessBuilder.Redirect.PIPE)
     environment?.let { builder.environment().apply { clear(); putAll(it) } }
     val process = try {

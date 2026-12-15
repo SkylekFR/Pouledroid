@@ -12,6 +12,7 @@ import kotlinx.coroutines.withTimeout
 import pouledroid.android.AdbDevice
 import pouledroid.android.inputTextArguments
 import pouledroid.android.runCommand
+import pouledroid.android.shellQuote
 import pouledroid.domain.DeviceException
 import pouledroid.domain.JourneyException
 import pouledroid.domain.ScreenSize
@@ -20,7 +21,10 @@ import pouledroid.domain.keycode
 import pouledroid.domain.normalizeSpaces
 import pouledroid.domain.parseUiXml
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.Base64
 import javax.imageio.ImageIO
+import kotlin.io.path.Path
+import kotlin.io.path.div
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -29,6 +33,13 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+
+object ArgumentEcho {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        args.forEach { println(Base64.getEncoder().encodeToString(it.toByteArray(Charsets.UTF_8))) }
+    }
+}
 
 class DeviceTest {
     @Test
@@ -242,6 +253,16 @@ class DeviceTest {
         val result = runCommand(listOf("sh", "-c", "printf out; printf err >&2; exit 3"))
         assertEquals(3 to "out", result.exitCode to result.text)
         assertEquals("err", result.errorText)
+    }
+
+    @Test
+    fun `process arguments preserve embedded quotes and backslashes`() = runBlocking {
+        val java = Platform.executable(Path(System.getProperty("java.home")) / "bin" / "java")
+        val args = listOf("echo \"a b\"", "input text ${shellQuote("it's; echo no")}", "", "ends with slash \\", "a\\\"b")
+        val result = runCommand(listOf(java.toString(), "-cp", System.getProperty("java.class.path"), ArgumentEcho::class.java.name) + args)
+        assertEquals("false", System.getProperty("jdk.lang.Process.allowAmbiguousCommands"))
+        assertEquals(0, result.exitCode, result.errorText)
+        assertEquals(args.map { Base64.getEncoder().encodeToString(it.toByteArray(Charsets.UTF_8)) }, result.text.lines().dropLast(1))
     }
 
     @Test
