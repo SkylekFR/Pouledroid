@@ -205,7 +205,7 @@ if [[ ! -f $CONF ]]; then
   say "Writing $CONF"
   TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
   [[ $MAX == auto ]] && MAX_TOML='"auto"' || MAX_TOML=$MAX
-  cat > "$CONF" <<EOF
+  ( umask 077; cat > "$CONF" <<EOF
 # pouledroid configuration. Restart after changes: systemctl restart pouledroid
 host = "$BIND"
 port = $PORT
@@ -232,6 +232,7 @@ headless = true
 allow_shell = true
 screenshot_max_side = 1280
 EOF
+  )
 fi
 chown -R "$SVC_USER:$SVC_USER" "$STATE" "$SDK"
 chown root:"$SVC_USER" "$CONF"; chmod 640 "$CONF"

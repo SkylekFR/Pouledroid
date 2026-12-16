@@ -25,7 +25,7 @@ class Pouledroid < Formula
       libexec.install "bin", "lib"
     end
     rm libexec/"bin/pouledroid.bat"
-    (bin/"pouledroid").write_env_script libexec/"bin/pouledroid", Language::Java.overridable_java_home_env("21")
+    (bin/"pouledroid").write_env_script libexec/"bin/pouledroid", "JAVA_HOME" => Language::Java.java_home("21")
   end
 
   def caveats
@@ -52,6 +52,12 @@ class Pouledroid < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/pouledroid --version") unless build.head?
+    assert_match "local", shell_output("#{bin}/pouledroid --help")
+    java17 = testpath/"jdk-17"
+    (java17/"bin").mkpath
+    (java17/"bin/java").write("#!/bin/sh\nexit 1\n")
+    (java17/"bin/java").chmod 0755
+    ENV["JAVA_HOME"] = java17.to_s
     assert_match "local", shell_output("#{bin}/pouledroid --help")
     # with no config, commands that need one explain what to do instead of crashing
     output = shell_output("POULEDROID_HOME=#{testpath} #{bin}/pouledroid doctor 2>&1", 1)

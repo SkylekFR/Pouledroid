@@ -1,12 +1,16 @@
 package pouledroid
 
+import java.nio.file.Files
 import java.nio.file.Paths
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.io.path.Path
 import kotlin.io.path.absolute
+import kotlin.io.path.readText
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeFalse
+import org.junit.jupiter.api.io.TempDir
 
 class InstallScriptTest {
     private val marker = "__SCRIPT_DIR__"
@@ -23,6 +27,37 @@ class InstallScriptTest {
     fun `file installer resolves its checkout directory`() {
         skipOnWindows()
         assertEquals(installer.parent.toString(), runInstaller(fromStdin = false))
+    }
+
+    @Test
+    fun `new config is private even if installation stops before chown`(@TempDir dir: java.nio.file.Path) {
+        skipOnWindows()
+        val config = dir.resolve("config.toml")
+        val section = installer.readText()
+            .substringAfter("# ---------------------------------------------------------------- 7. config")
+            .substringBefore("# ---------------------------------------------------------------- 8. KSM")
+        val script = """
+            set -euo pipefail
+            umask 022
+            say() { :; }
+            openssl() { printf 'test-token'; }
+            chown() { return 1; }
+            CONF=${'$'}TEST_CONFIG
+            MAX=auto BIND=127.0.0.1 PORT=8765 SDK=/sdk AVD_HOME=/avd AVD_NAME=base
+            STATE=/state WARM=1 MEMORY=2048 SVC_USER=pouledroid
+            $section
+        """.trimIndent()
+        val process = ProcessBuilder("bash", "-c", script)
+            .redirectErrorStream(true)
+            .apply { environment()["TEST_CONFIG"] = config.toString() }
+            .start()
+        val output = process.inputStream.bufferedReader().readText()
+        assertEquals(1, process.waitFor(), output)
+        assertTrue(config.readText().contains("token = \"test-token\""))
+        assertEquals(
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+            Files.getPosixFilePermissions(config),
+        )
     }
 
     private fun skipOnWindows() {
