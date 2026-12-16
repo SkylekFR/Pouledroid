@@ -17,6 +17,7 @@ import pouledroid.domain.DeviceException
 import pouledroid.domain.JourneyException
 import pouledroid.domain.ScreenSize
 import pouledroid.domain.Selector
+import pouledroid.domain.foregroundPackages
 import pouledroid.domain.keycode
 import pouledroid.domain.normalizeSpaces
 import pouledroid.domain.parseUiXml
@@ -42,6 +43,41 @@ object ArgumentEcho {
 }
 
 class DeviceTest {
+    @Test
+    fun `foreground uses the current focus package without package-prefix collisions`() {
+        assertEquals(
+            setOf("com.example.app"),
+            foregroundPackages(
+                "mCurrentFocus=Window{123 u0 com.example.app/.MainActivity t123}\n" +
+                    "mFocusedApp=ActivityRecord{u0 com.example.app/.MainActivity t123}",
+            ),
+        )
+        assertEquals(
+            setOf("com.other.app"),
+            foregroundPackages(
+                "mCurrentFocus=Window{123 u0 com.other.app/.MainActivity t123}\n" +
+                    "mFocusedApp=ActivityRecord{u0 com.example.app/.OldActivity t122}",
+            ),
+        )
+        assertEquals(
+            setOf("com.example.app"),
+            foregroundPackages("mFocusedApp=ActivityRecord{u0 com.example.app/.MainActivity t123}"),
+        )
+        assertEquals(
+            setOf("com.work.profile"),
+            foregroundPackages("mCurrentFocus=Window{123 u10 com.work.profile/.MainActivity t123}"),
+        )
+        assertEquals(
+            emptySet(),
+            foregroundPackages("mCurrentFocus=Window{123 u0=null}\nmFocusedApp=ActivityRecord{u0 com.example.app/.MainActivity t123}"),
+        )
+        assertEquals(
+            emptySet(),
+            foregroundPackages("mCurrentFocus=Window{123 u10 Application Error: com.example.app}"),
+        )
+        assertEquals(emptySet(), foregroundPackages("mCurrentFocus=Window{123 u10 com.example.app/}"))
+    }
+
     @Test
     fun `parses the UI and finds elements with selectors`() {
         val nodes = parseUiXml(UI_XML)
@@ -98,6 +134,12 @@ class DeviceTest {
             assertFailsWith<JourneyException> { Selector.parse(mapOf(field to null)) }
         }
         assertEquals(Selector(text = "OK"), Selector.parse(mapOf("text" to "OK", "id" to null)))
+    }
+
+    @Test
+    fun `rejects negative selector indices`() {
+        assertFailsWith<JourneyException> { Selector(index = -1) }
+        assertFailsWith<JourneyException> { Selector.parse(mapOf("text" to "OK", "index" to -1)) }
     }
 
     @Test

@@ -5,6 +5,7 @@ import pouledroid.ApkSource
 import pouledroid.domain.JourneyException
 import pouledroid.domain.Selector
 import pouledroid.domain.StepFailedException
+import pouledroid.domain.foregroundPackages
 import pouledroid.domain.keycode
 import pouledroid.domain.show
 
@@ -136,7 +137,7 @@ object Launch : Action("launch", "start an app and wait for it: package name, or
         if (options?.flag("clear_data") == true) context.device.stop(packageName, clearData = true)
         context.device.launch(packageName, options?.get("activity")?.toString())
         val deadline = System.nanoTime() + (timeoutSeconds * 1e9).toLong()
-        while (packageName !in context.device.foreground()) {
+        while (packageName !in foregroundPackages(context.device.foreground())) {
             if (System.nanoTime() >= deadline) {
                 throw StepFailedException("$packageName did not come to the foreground within ${seconds(timeoutSeconds)}s")
             }

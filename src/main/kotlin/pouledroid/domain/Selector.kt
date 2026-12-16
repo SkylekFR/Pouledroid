@@ -15,6 +15,10 @@ data class Selector(
     val exact: Boolean = false,
     val index: Int = 0,
 ) {
+    init {
+        if (index < 0) throw JourneyException("selector: index must be a non-negative integer, got '$index'")
+    }
+
     fun matches(nodes: List<Node>): List<Node> = nodes.filter { node ->
         same(node.text, text) && same(node.description, desc) &&
             (id == null || same(node.resourceId, id) || same(node.shortId, id))
@@ -57,13 +61,18 @@ data class Selector(
             }
             val unknown = raw.keys.map { it.toString() }.filter { it !in KEYS && it !in extraKeys && it != "timeout" }
             if (unknown.isNotEmpty()) throw JourneyException("$where: unknown selector key(s) ${unknown.sorted()}")
-            val index = raw["index"]?.let { it.toString().toIntOrNull() ?: throw JourneyException("$where: index must be a number, got '$it'") }
+            val index = raw["index"]?.let {
+                val parsed = it.toString().toIntOrNull()
+                    ?: throw JourneyException("$where: index must be a number, got '$it'")
+                if (parsed < 0) throw JourneyException("$where: index must be a non-negative integer, got '$it'")
+                parsed
+            } ?: 0
             return Selector(
                 text = raw["text"]?.toString(),
                 id = raw["id"]?.toString(),
                 desc = raw["desc"]?.toString(),
                 exact = raw["exact"] == true,
-                index = index ?: 0,
+                index = index,
             )
         }
 

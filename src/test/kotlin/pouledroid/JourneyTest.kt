@@ -66,6 +66,19 @@ private fun assertJourneyError(message: String, block: () -> Unit) {
 
 class JourneyFormatTest {
     @Test
+    fun `assert_not_visible rejects a negative selector index`() {
+        assertJourneyError("index must be a non-negative integer") {
+            Journey.fromYaml(
+                """
+                name: negative-index
+                steps:
+                  - assert_not_visible: {text: Cookie banner, index: -1}
+                """.trimIndent(),
+            )
+        }
+    }
+
+    @Test
     fun `YAML round trip and validation`() {
         val journey = Journey.fromYaml(LOGIN)
         assertEquals("login", journey.name)

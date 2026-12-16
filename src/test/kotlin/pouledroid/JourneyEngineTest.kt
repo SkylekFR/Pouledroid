@@ -16,6 +16,7 @@ import pouledroid.domain.StepFailedException
 import pouledroid.journeys.Journey
 import pouledroid.journeys.JourneyReport
 import pouledroid.journeys.JourneyRunner
+import pouledroid.journeys.Launch
 import pouledroid.journeys.PlanReport
 import pouledroid.journeys.StepContext
 import pouledroid.journeys.StepExecutor
@@ -64,6 +65,39 @@ private fun context(adb: Adb, allowShell: Boolean = true) =
 private fun FakeDevice.swipes() = log.count { it.startsWith("input swipe") }
 
 class JourneyEngineTest {
+    @Test
+    fun `launch waits for the exact foreground package`() = runTest {
+        var foreground = "com.example.app.debug/.Main"
+        var focusReads = 0
+        val adb = object : Adb {
+            override val serial = "emulator-5554"
+
+            override suspend fun run(vararg args: String, timeoutSeconds: Double): CommandResult =
+                if (args[1].startsWith("dumpsys window")) {
+                    focusReads++
+                    CommandResult(0, "mCurrentFocus=Window{123 u10 $foreground}\n")
+                } else {
+                    CommandResult(0, "Events injected: 1\n")
+                }
+        }
+
+        val error = assertFailsWith<StepFailedException> {
+            Launch.run(context(adb), "com.example.app", 0.0)
+        }
+        assertContains(error.message!!, "com.example.app did not come to the foreground")
+        assertEquals(1, focusReads)
+
+        foreground = "Application Error: com.example.app"
+        assertFailsWith<StepFailedException> {
+            Launch.run(context(adb), "com.example.app", 0.0)
+        }
+        assertEquals(2, focusReads)
+
+        foreground = "com.example.app/.Main"
+        Launch.run(context(adb), "com.example.app", 0.0)
+        assertEquals(3, focusReads)
+    }
+
     @Test
     fun `parametrize scans each string once`() {
         val params = mapOf("email" to "bob", "password" to "e")
