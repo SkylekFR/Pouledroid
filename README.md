@@ -95,9 +95,10 @@ pouledroid runs the emulators as one pool, on your machine or on a server, and *
 
 | Option | Default | |
 |---|---|---|
+| `--profile` | standard | `standard` or `light`: see [Emulator profiles](#emulator-profiles) |
 | `--max` | auto | Max concurrent emulators |
 | `--warm` | 1 | Emulators kept booted for instant leases |
-| `--memory` | 2048 | Guest RAM per emulator (MB) |
+| `--memory` | 2048 (light: 1536) | Guest RAM per emulator (MB) |
 | `--api` / `--variant` | 34 / google_apis | System image |
 | `--show-windows` | off | Show emulator windows (handy to watch agents) |
 | `--sdk PATH` | auto-detected | Android SDK to use |
@@ -126,9 +127,10 @@ sudo ./install.sh --api 34 --variant google_apis --memory 2048 --max auto --warm
 
 | Option | Default | Meaning |
 |---|---|---|
+| `--profile` | standard | `standard` or `light`: see [Emulator profiles](#emulator-profiles) |
 | `--api` | 34 | Android API level |
-| `--variant` | google_apis | `google_apis`, `google_apis_playstore` or `default` |
-| `--memory` | 2048 | Guest RAM per emulator (MB) |
+| `--variant` | google_apis | `google_apis`, `google_apis_playstore`, `default`, `aosp_atd` or `google_atd` |
+| `--memory` | 2048 (light: 1536) | Guest RAM per emulator (MB) |
 | `--max` | auto | Max concurrent emulators. `auto` sizes from the RAM available at startup (minus `ram_reserve_mb`) and CPU, capped at 16 (adb's auto-discovery limit) |
 | `--warm` | 1 | Emulators kept booted for instant leases |
 | `--port` / `--bind` | 8765 / 0.0.0.0 | HTTP listener |
@@ -136,6 +138,26 @@ sudo ./install.sh --api 34 --variant google_apis --memory 2048 --max auto --warm
 | `--no-service` | | Do not install the systemd unit |
 
 The installer can be run again safely. It installs Java 21, pouledroid itself, the Android SDK (cmdline-tools, emulator, platform-tools, system image) under `/opt/pouledroid`, creates the AVD under `/var/lib/pouledroid/avd`, cold-boots it once to save the `pouledroid-clean` snapshot (animations off, lock screen disabled, screen always on), writes `/etc/pouledroid/config.toml` with a random token, and starts the `pouledroid` systemd service under a dedicated `pouledroid` user.
+
+## Emulator profiles
+
+Choose at setup how heavy each emulator is: `pouledroid local --profile light`, or `sudo ./install.sh --profile light` on a server.
+
+| | `standard` (default) | `light` |
+|---|---|---|
+| System image | Google APIs, API 34 | the same image |
+| Guest RAM | 2048 MB | 1536 MB, and a low-RAM device (`-lowram`) |
+| Screen | 1080x2400, screenshots sent at 576x1280 | 720x1280, screenshots sent at 540x960: smaller screenshots and UI dumps, so fewer tokens per agent action |
+| Background apps | as shipped | assistant, media apps, ads measurement, telemetry, printing and screensavers disabled in the clean snapshot; fewer cached processes; no Google account, so nothing syncs |
+| Still works | everything | Play Services (Firebase, Google Sign-In, FCM), WebView, Chrome, contacts, dialer, `adb shell` |
+
+The light profile fits more emulators on the same machine, and the stock emulator tools all keep working. It reports itself as a low-RAM device, so apps that check `ActivityManager.isLowRamDevice()` behave as they would on a low-end phone. Test on `standard` when that matters. Neither profile has a camera: the AVDs are created with `hw.camera.back` and `hw.camera.front` set to `none`, so apps that capture with Camera/Camera2 find no camera device.
+
+Each profile has its own AVD and snapshot: switch with `pouledroid local --profile light --reconfigure` (or rerun the server installer with the other `--profile`); the other profile stays on disk, ready to switch back. Stop the pool first: `pouledroid local` refuses to change the AVD or its snapshot while the pool is serving.
+
+For an even smaller guest, pass `--variant aosp_atd` (or `google_atd`): an [Automated Test Device](https://developer.android.com/studio/test/gradle-managed-devices) image, without preinstalled apps or a launcher. Setup picks the newest API level that exists for your processor.
+
+The slimming in the light profile is adapted from [avdslim](https://github.com/kdbhalala/avdslim) (MIT), which measured the same techniques on a single emulator.
 
 ## Journeys: record once, replay without AI
 

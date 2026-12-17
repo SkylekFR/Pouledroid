@@ -23,6 +23,8 @@ data class Config(
     // Android SDK and AVD
     val sdkRoot: Path = Path("/opt/pouledroid/android-sdk"),
     val avdHome: Path = Path("/var/lib/pouledroid/avd"),
+    /** The emulator profile the AVD was made with: "standard" or "light" (see EmulatorProfile). */
+    val profile: String = "standard",
     val avdName: String = "pouledroid-base",
     val snapshot: String = "pouledroid-clean",
     val stateDir: Path = Path("/var/lib/pouledroid"),
@@ -64,8 +66,10 @@ data class Config(
 
     // Tools
     val allowShell: Boolean = true,
+    /** Longest side of screenshots sent to agents. Without the key: the profile's default (light: 960). */
     val screenshotMaxSide: Int = 1280,
 ) {
+    val emulatorProfile: EmulatorProfile get() = EmulatorProfile.of(profile)
     val emulatorBin: Path get() = Platform.executable(sdkRoot / "emulator" / "emulator")
 
     val adbBin: Path
@@ -109,7 +113,7 @@ data class Config(
 
         /** The TOML key of every setting. */
         val KEYS = listOf(
-            "host", "port", "token", "sdk_root", "avd_home", "avd_name", "snapshot", "state_dir",
+            "host", "port", "token", "sdk_root", "avd_home", "profile", "avd_name", "snapshot", "state_dir",
             "max_emulators", "min_warm", "memory_mb", "cores", "ram_reserve_mb", "base_port",
             "lease_ttl_s", "idle_shutdown_s", "boot_timeout_s", "reset_on_release",
             "network_check", "network_timeout_s", "network_check_host",
@@ -138,12 +142,14 @@ data class Config(
         fun fromValues(values: Map<String, Any>): Config {
             val d = Config()
             val v = Values(values)
+            val profile = v.string("profile", d.profile)
             return Config(
                 host = v.string("host", d.host),
                 port = v.int("port", d.port),
                 token = v.string("token", d.token),
                 sdkRoot = v.path("sdk_root", d.sdkRoot),
                 avdHome = v.path("avd_home", d.avdHome),
+                profile = profile,
                 avdName = v.string("avd_name", d.avdName),
                 snapshot = v.string("snapshot", d.snapshot),
                 stateDir = v.path("state_dir", d.stateDir),
@@ -165,7 +171,10 @@ data class Config(
                 extraArgs = v.list("extra_args", d.extraArgs),
                 journeysDir = v.string("journeys_dir", d.journeysDir),
                 allowShell = v.bool("allow_shell", d.allowShell),
-                screenshotMaxSide = v.int("screenshot_max_side", d.screenshotMaxSide),
+                screenshotMaxSide = v.int(
+                    "screenshot_max_side",
+                    EmulatorProfile.find(profile)?.screenshotMaxSide ?: d.screenshotMaxSide,
+                ),
             )
         }
     }

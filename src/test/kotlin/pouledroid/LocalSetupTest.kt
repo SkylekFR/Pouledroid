@@ -33,8 +33,14 @@ import kotlin.test.assertTrue
 /** Stands in for sdkmanager/avdmanager, the download and the snapshot boot. */
 class SetupHarness(val tmp: Path) {
     val calls = mutableListOf<List<String>>()
+    /** Packages that sdkmanager pretends not to know. */
+    val unavailable = mutableSetOf<String>()
+    /** Packages that exist but whose installation fails, as a broken download would. */
+    val failing = mutableSetOf<String>()
     val downloads = mutableListOf<String>()
     val home = tmp / "home"
+    /** What the in-use check answers: a reason means the pool looks like it is serving. */
+    var inUse: (Config) -> String? = { null }
 
     /** An SDK with adb, the emulator and a system image, but no AVD and no command-line tools yet. */
     val sdk: Path = (tmp / "sdk").also { sdk ->
@@ -46,11 +52,17 @@ class SetupHarness(val tmp: Path) {
 
     private val runner = SdkCommandRunner { command, environment, _, _ ->
         calls += command
+        command.firstOrNull { it in unavailable }?.let { throw SetupException("sdkmanager --install failed: Failed to find package '$it'") }
+        command.firstOrNull { it in failing }?.let { throw SetupException("sdkmanager --install failed: Download interrupted: $it") }
+        if ("sdkmanager" in command[0] && "--install" in command) {
+            command.filter { it.startsWith("system-images;") }.forEach { sdk.resolve(it.replace(';', '/')).createDirectories() }
+        }
         if ("avdmanager" in command[0]) {
             val avdHome = Path(environment.getValue("ANDROID_AVD_HOME"))
-            (avdHome / "pouledroid-base.avd").createDirectories()
-            (avdHome / "pouledroid-base.ini").writeText("path=x\n")
-            (avdHome / "pouledroid-base.avd" / "config.ini").writeText("hw.ramSize=1536\nhw.keyboard=no\n")
+            val name = command[command.indexOf("-n") + 1]
+            (avdHome / "$name.avd").createDirectories()
+            (avdHome / "$name.ini").writeText("path=x\n")
+            (avdHome / "$name.avd" / "config.ini").writeText("hw.ramSize=1536\nhw.keyboard=no\n")
         }
         ""
     }
@@ -68,6 +80,7 @@ class SetupHarness(val tmp: Path) {
     suspend fun setup(options: LocalOptions) = localSetup(
         options, home = home, runner = runner, downloader = downloader, javaHome = tmp / "jdk",
         prepareSnapshot = { it.snapshotDir.createDirectories() },
+        inUse = { inUse(it) },
     )
 }
 
@@ -117,6 +130,138 @@ class LocalSetupTest {
         val install = harness.calls.first { "sdkmanager" in it[0] && "--install" in it }
         assertTrue(install.any { it.startsWith("system-images;android-35;google_apis;") })
     }
+
+    @Test
+    fun `the light profile slims the same image, on a smaller screen with less RAM`() = runTest {
+        val config = harness.setup(LocalOptions(EmulatorProfile.LIGHT, sdk = harness.sdk))
+        assertEquals("light", config.profile)
+        assertEquals("pouledroid-light", config.avdName)
+        assertEquals(1536, config.memoryMb)
+        val create = harness.calls.first { "avdmanager" in it[0] }
+        assertTrue(create.contains(systemImageName(34, "google_apis")), create.toString())
+        assertTrue(harness.calls.none { "sdkmanager" in it[0] }, "the standard image was already installed")
+        val ini = (config.avdHome / "pouledroid-light.avd" / "config.ini").readText()
+        assertContains(ini, "hw.lcd.width=720")
+        assertContains(ini, "hw.lcd.height=1280")
+        assertContains(ini, "disk.dataPartition.size=4G")
+        assertContains(ini, "hw.ramSize=1536")
+        assertTrue("-lowram" in pouledroid.android.EmulatorBackend(config).command(5554))
+        assertTrue("-lowram" !in pouledroid.android.EmulatorBackend(config.copy(profile = "standard")).command(5554))
+        assertTrue(config.snapshotDir.exists())
+    }
+
+    @Test
+    fun `ATD images fall back to an older API level when one does not exist`() = runTest {
+        harness.unavailable += systemImageName(34, "aosp_atd")
+        val config = harness.setup(LocalOptions(EmulatorProfile.LIGHT, variant = "aosp_atd", sdk = harness.sdk))
+        val create = harness.calls.first { "avdmanager" in it[0] }
+        assertTrue(create.contains(systemImageName(33, "aosp_atd")), create.toString())
+        assertEquals("pouledroid-light", config.avdName)
+    }
+
+    @Test
+    fun `an installed older ATD image does not win over a newer one that exists`() = runTest {
+        (harness.sdk / "system-images" / "android-30" / "aosp_atd" / Platform.systemImageAbi()).createDirectories()
+        harness.setup(LocalOptions(EmulatorProfile.LIGHT, variant = "aosp_atd", sdk = harness.sdk))
+        val create = harness.calls.first { "avdmanager" in it[0] }
+        assertTrue(create.contains(systemImageName(34, "aosp_atd")), create.toString())
+    }
+
+    @Test
+    fun `a failed install of an image that exists is an error, not a fallback`() = runTest {
+        harness.failing += systemImageName(34, "aosp_atd")
+        val error = assertFailsWith<SetupException> {
+            harness.setup(LocalOptions(EmulatorProfile.LIGHT, variant = "aosp_atd", sdk = harness.sdk))
+        }
+        assertContains(error.message!!, "Download interrupted")
+        assertTrue(harness.calls.none { call -> call.any { it.startsWith("system-images;android-33;") } }, "no older image tried")
+        assertTrue(harness.calls.none { "avdmanager" in it[0] }, "no AVD created")
+    }
+
+    @Test
+    fun `an explicit API level is not replaced by another one`() = runTest {
+        harness.unavailable += systemImageName(31, "aosp_atd")
+        val error = kotlin.test.assertFailsWith<SetupException> {
+            harness.setup(LocalOptions(EmulatorProfile.LIGHT, api = 31, variant = "aosp_atd", sdk = harness.sdk))
+        }
+        assertContains(error.message!!, "android-31;aosp_atd")
+    }
+
+    @Test
+    fun `switching profile keeps the other AVD`() = runTest {
+        harness.setup(LocalOptions(sdk = harness.sdk))
+        val config = harness.setup(LocalOptions(EmulatorProfile.LIGHT, sdk = harness.sdk, reconfigure = true))
+        assertEquals("pouledroid-light", config.avdName)
+        assertTrue((config.avdHome / "pouledroid-base.ini").exists())
+        assertTrue((config.avdHome / "pouledroid-light.ini").exists())
+        assertEquals(2, harness.calls.count { "avdmanager" in it[0] })
+    }
+
+    @Test
+    fun `a new RAM size recreates the clean snapshot`() = runTest {
+        val first = harness.setup(LocalOptions(sdk = harness.sdk))
+        val marker = (first.snapshotDir / "snapshot.pb").also { it.writeText("old") }
+        harness.setup(LocalOptions(sdk = harness.sdk, reconfigure = true))
+        assertTrue(marker.exists(), "same RAM: the snapshot is kept")
+
+        val config = harness.setup(LocalOptions(sdk = harness.sdk, memoryMb = 3072, reconfigure = true))
+        assertTrue(!marker.exists(), "new RAM: the old snapshot is gone")
+        assertTrue(config.snapshotDir.exists(), "and a new one was made")
+        assertContains((config.avdHome / "pouledroid-base.avd" / "config.ini").readText(), "hw.ramSize=3072")
+    }
+
+    @Test
+    fun `a pool that is serving is not reconfigured`() = runTest {
+        val first = harness.setup(LocalOptions(sdk = harness.sdk))
+        val marker = (first.snapshotDir / "snapshot.pb").also { it.writeText("clean") }
+        val configText = (harness.home / "config.toml").readText()
+        harness.inUse = { "port ${it.port} is in use" }
+
+        val error = assertFailsWith<SetupException> {
+            harness.setup(LocalOptions(sdk = harness.sdk, memoryMb = 3072, reconfigure = true))
+        }
+        assertContains(error.message!!, "port 8765 is in use")
+        assertContains(error.message!!, "Stop the pool")
+        assertEquals(configText, (harness.home / "config.toml").readText(), "config untouched")
+        assertTrue(marker.exists(), "the snapshot the pool resets from is kept")
+        assertContains((first.avdHome / "pouledroid-base.avd" / "config.ini").readText(), "hw.ramSize=2048")
+
+        // A RAM size edited by hand in the config is refused the same way.
+        (harness.home / "config.toml").writeText(configText.replace("memory_mb = 2048", "memory_mb = 3072"))
+        assertFailsWith<SetupException> { harness.setup(LocalOptions(sdk = harness.sdk)) }
+        assertTrue(marker.exists())
+
+        // A plain rerun that changes nothing still works while serving.
+        (harness.home / "config.toml").writeText(configText)
+        harness.setup(LocalOptions(sdk = harness.sdk))
+        assertTrue(marker.exists())
+    }
+
+    @Test
+    fun `the in-use check sees a listening port`() {
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use {
+            assertContains(pouledroid.setup.poolInUse(Config(port = it.localPort, avdName = "no-such-avd-${System.nanoTime()}"))!!, "port ${it.localPort}")
+        }
+        val freePort = ServerSocket(0).use { it.localPort }
+        assertEquals(null, pouledroid.setup.poolInUse(Config(port = freePort, avdName = "no-such-avd-${System.nanoTime()}")))
+    }
+
+    @Test
+    fun `light screenshots are smaller than standard ones by default`() {
+        val light = Config.fromValues(mapOf("profile" to "light"))
+        val standard = Config.fromValues(mapOf("profile" to "standard"))
+        assertEquals(960, light.screenshotMaxSide)
+        assertEquals(1280, standard.screenshotMaxSide)
+        assertEquals(1280, Config.fromValues(mapOf("profile" to "light", "screenshot_max_side" to 1280L)).screenshotMaxSide)
+        // Pixels sent for each screen, scaled as AdbDevice.screenshot does.
+        fun pixels(width: Int, height: Int, maxSide: Int): Double {
+            val scale = minOf(1.0, maxSide.toDouble() / maxOf(width, height))
+            return width * scale * height * scale
+        }
+        assertTrue(pixels(720, 1280, light.screenshotMaxSide) < pixels(1080, 2400, standard.screenshotMaxSide))
+    }
+
+    private fun systemImageName(api: Int, variant: String) = pouledroid.android.systemImage(api, variant)
 
     @Test
     fun `a hung SDK tool is stopped at the timeout`() {

@@ -44,6 +44,53 @@ object ArgumentEcho {
 
 class DeviceTest {
     @Test
+    fun `slimming disables the background apps the image has, and nothing else`() = runTest {
+        val adb = object : pouledroid.android.Adb {
+            override val serial = "emulator-5554"
+            val calls = mutableListOf<String>()
+            override suspend fun run(vararg args: String, timeoutSeconds: Double): pouledroid.android.CommandResult {
+                val command = args.drop(1).joinToString(" ")
+                calls += command
+                return when {
+                    command == "pm list packages -e" -> pouledroid.android.CommandResult(
+                        0, "package:com.google.android.youtube\npackage:com.example.app\npackage:com.google.android.gms\n",
+                    )
+                    command.startsWith("pm disable-user") -> pouledroid.android.CommandResult(
+                        0, "Package ${command.substringAfterLast(' ')} new state: disabled-user\n",
+                    )
+                    else -> pouledroid.android.CommandResult(0, "")
+                }
+            }
+        }
+        assertEquals(listOf("com.google.android.youtube"), pouledroid.android.slimDevice(adb))
+        assertEquals(1, adb.calls.count { it.startsWith("pm disable-user") })
+        assertContains(adb.calls, "device_config put activity_manager max_cached_processes 4")
+        assertContains(adb.calls, "svc bluetooth disable")
+        assertTrue(adb.calls.none { it.startsWith("settings put") }, adb.calls.toString())
+        // what an app under test may need is never on the list
+        for (kept in listOf("com.google.android.gms", "com.google.android.webview", "com.android.chrome", "com.android.camera2")) {
+            kotlin.test.assertFalse(kept in pouledroid.android.SLIM_PACKAGES, kept)
+        }
+    }
+
+    @Test
+    fun `slimming fails when the package list cannot be read, so no fat snapshot is saved`() = runTest {
+        val adb = object : pouledroid.android.Adb {
+            override val serial = "emulator-5554"
+            val calls = mutableListOf<String>()
+            override suspend fun run(vararg args: String, timeoutSeconds: Double): pouledroid.android.CommandResult {
+                val command = args.drop(1).joinToString(" ")
+                calls += command
+                return if (command == "pm list packages -e") pouledroid.android.CommandResult(1, "", "cmd: Can't find service: package")
+                else pouledroid.android.CommandResult(0, "")
+            }
+        }
+        val error = assertFailsWith<DeviceException> { pouledroid.android.slimDevice(adb) }
+        assertContains(error.message!!, "Can't find service")
+        assertEquals(listOf("pm list packages -e"), adb.calls)
+    }
+
+    @Test
     fun `foreground uses the current focus package without package-prefix collisions`() {
         assertEquals(
             setOf("com.example.app"),
