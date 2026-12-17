@@ -1,10 +1,16 @@
 package pouledroid
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import pouledroid.android.Adb
+import pouledroid.android.CommandResult
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -54,7 +60,9 @@ class ServerTest {
                         listOf("acquire_device", "release_device", "screenshot", "ui_tree", "tap_element", "type_text", "install_apk", "shell", "pool_status"),
                     ),
                 )
-                val leaseA = a.call("acquire_device", mapOf("label" to "agent-a")).json
+                val leaseAAnswer = a.call("acquire_device", mapOf("label" to "agent-a"))
+                val leaseA = leaseAAnswer.json
+                assertEquals(leaseA, leaseAAnswer.structuredContent)
                 val leaseB = b.call("acquire_device", mapOf("label" to "agent-b")).json
                 assertNotEquals(leaseA["serial"], leaseB["serial"])
                 assertEquals("1080x2400", leaseA["screen"]!!.jsonPrimitive.content)
@@ -65,6 +73,12 @@ class ServerTest {
                 val tap = a.call("tap_element", mapOf("lease_id" to idA, "text" to "sign in"))
                 assertFalse(tap.isError, tap.text)
                 assertContains(tap.text, "(540,1075)")
+                val blank = a.call("tap_element", mapOf("lease_id" to idA, "text" to "  "))
+                assertTrue(blank.isError)
+                assertContains(blank.text, "give at least one")
+                val mixed = a.call("tap_element", mapOf("lease_id" to idA, "text" to "Sign in", "resource_id" to "", "exact" to true))
+                assertFalse(mixed.isError, mixed.text)
+                assertContains(mixed.text, "(540,1075)")
 
                 // Agent b can't use agent a's lease once released, and errors are readable.
                 a.call("release_device", mapOf("lease_id" to idA))
@@ -76,7 +90,10 @@ class ServerTest {
                 assertTrue(badKey.isError)
                 assertContains(badKey.text, "unknown key")
 
-                val labels = b.call("pool_status").json["emulators"]!!.jsonArray.map { it.jsonObject["lease_label"]?.jsonPrimitive?.content }
+                val statusAnswer = b.call("pool_status")
+                val status = statusAnswer.json
+                assertEquals(status, statusAnswer.structuredContent)
+                val labels = status["emulators"]!!.jsonArray.map { it.jsonObject["lease_label"]?.jsonPrimitive?.content }
                 assertContains(labels, "agent-b")
             }
         }
@@ -90,6 +107,39 @@ class ServerTest {
             val answer = client.call("screenshot", mapOf("lease_id" to lease))
             assertTrue(answer.isError)
             assertContains(answer.text, "PNG")
+        }
+    }
+
+    @Test
+    fun `cancelled acquisition releases its lease while fetching screen details`() = runBlocking<Unit> {
+        val screenDetailsStarted = CompletableDeferred<Unit>()
+        val backend = FakeBackend(adbFactory = { instance ->
+            val delegate = FakeAdb(instance.serial)
+            object : Adb {
+                override val serial = delegate.serial
+
+                override suspend fun run(vararg args: String, timeoutSeconds: Double): CommandResult {
+                    if (args.getOrNull(1)?.contains("dumpsys window displays") == true) {
+                        screenDetailsStarted.complete(Unit)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                    return delegate.run(*args, timeoutSeconds = timeoutSeconds)
+                }
+            }
+        })
+        val isolatedServer = TestServer(
+            Config(host = "127.0.0.1", token = TOKEN, maxEmulators = "1", minWarm = 0, stateDir = createTempDirectory("pouledroid-cancel")),
+            backend,
+        )
+        try {
+            val acquisition = launch { pouledroid.server.tools.acquireDevice(isolatedServer.app, "cancelled", 0.0) }
+            withTimeout(2000) { screenDetailsStarted.await() }
+            acquisition.cancelAndJoin()
+            val status = isolatedServer.pool.status().emulators.single()
+            assertFalse(status.state == "leased", "cancelled acquisition retained a lease: $status")
+            assertEquals(null, status.leaseLabel)
+        } finally {
+            isolatedServer.close()
         }
     }
 

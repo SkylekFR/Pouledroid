@@ -1,5 +1,7 @@
 package pouledroid.android
 
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.xml.sax.SAXException
 import pouledroid.domain.Device
 import pouledroid.domain.DeviceException
@@ -21,6 +23,8 @@ import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+private val screenshotPermits = Semaphore(1)
 
 /**
  * Quotes text for `adb shell input text`, one argument per `input text` call. Android's `input`
@@ -135,7 +139,10 @@ class AdbDevice(private val adb: Adb) : Device {
         }
     }
 
-    override suspend fun screenshot(maxSide: Int): Screenshot {
+    override suspend fun screenshot(maxSide: Int): Screenshot =
+        screenshotPermits.withPermit { captureScreenshot(maxSide) }
+
+    private suspend fun captureScreenshot(maxSide: Int): Screenshot {
         val png = adb.execOut("screencap -p", timeoutSeconds = 30.0).check("screencap").stdout
         val image = ImageIO.read(png.inputStream()) ?: throw DeviceException("screencap returned no PNG data")
         val scale = if (maxSide > 0) minOf(1.0, maxSide.toDouble() / max(image.width, image.height)) else 1.0

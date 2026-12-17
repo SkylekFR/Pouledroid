@@ -105,14 +105,21 @@ class Args(private val values: JsonObject, private val params: Map<String, Param
 sealed interface Reply {
     val isError: Boolean
 
-    data class Text(val text: String, override val isError: Boolean = false) : Reply
+    data class Text(
+        val text: String,
+        override val isError: Boolean = false,
+        val structuredContent: JsonObject? = null,
+    ) : Reply
     data class Image(val jpeg: ByteArray, val text: String, override val isError: Boolean = false) : Reply
 }
 
 fun text(value: String): Reply = Reply.Text(value)
 
-/** Pretty JSON, for structured answers. */
-fun json(value: JsonElement): Reply = Reply.Text(Json { prettyPrint = true }.encodeToString(JsonElement.serializer(), value))
+/** Pretty JSON, for structured answers. JSON objects are returned as MCP structuredContent too. */
+fun json(value: JsonElement): Reply {
+    val text = Json { prettyPrint = true }.encodeToString(JsonElement.serializer(), value)
+    return Reply.Text(text, structuredContent = (value as? JsonObject))
+}
 
 fun image(jpeg: ByteArray, text: String): Reply = Reply.Image(jpeg, text)
 
@@ -152,7 +159,11 @@ class ToolRegistry(private val server: Server) {
      */
     private suspend fun replyToResult(tool: String, call: suspend () -> Reply): CallToolResult = try {
         when (val reply = call()) {
-            is Reply.Text -> CallToolResult(listOf(TextContent(reply.text)), isError = reply.isError)
+            is Reply.Text -> CallToolResult(
+                listOf(TextContent(reply.text)),
+                isError = reply.isError,
+                structuredContent = reply.structuredContent,
+            )
             is Reply.Image -> CallToolResult(
                 buildList<ContentBlock> {
                     add(ImageContent(Base64.getEncoder().encodeToString(reply.jpeg), "image/jpeg"))

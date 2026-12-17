@@ -186,7 +186,12 @@ class EmulatorBackend(private val config: Config) : Backend {
     /** After a stop: the old emulator's ports can take a moment to be released. */
     private suspend fun waitForPort(port: Int) {
         val deadline = System.nanoTime() + 10_000_000_000L
-        while (!isPortFree(port) && System.nanoTime() < deadline) delay(250)
+        while (!isPortFree(port)) {
+            if (System.nanoTime() >= deadline) {
+                throw DeviceException("emulator ports $port/${port + 1} still occupied after 10s")
+            }
+            delay(250)
+        }
     }
 
     override fun isAlive(instance: Instance) = instance.process?.isAlive == true

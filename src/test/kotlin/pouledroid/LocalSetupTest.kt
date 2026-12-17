@@ -116,6 +116,15 @@ class LocalSetupTest {
     }
 
     @Test
+    fun `local mode always binds to loopback even with a non-loopback configured host`() = runTest {
+        harness.setup(LocalOptions(sdk = harness.sdk))
+        val configFile = harness.home / "config.toml"
+        configFile.writeText(configFile.readText().replace("host = \"127.0.0.1\"", "host = \"0.0.0.0\""))
+
+        assertEquals("127.0.0.1", harness.setup(LocalOptions(sdk = harness.sdk)).host)
+    }
+
+    @Test
     fun `a missing system image is installed`() = runTest {
         harness.setup(LocalOptions(sdk = harness.sdk, api = 35))
         val install = harness.calls.first { "sdkmanager" in it[0] && "--install" in it }

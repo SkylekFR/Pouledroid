@@ -35,7 +35,7 @@ class StepExecutor(val context: StepContext) {
      * `sleep` longer than its timeout, a screen dump or a device command that hangs.
      */
     suspend fun execute(step: Step, timeoutSeconds: Double? = null) {
-        Actions.validate(step)
+        Actions.validate(step, timeoutOverride = timeoutSeconds)
         val action = Actions.of(step)!!
         val timeout = timeoutFor(step, timeoutSeconds)
         withTimeoutOrNull(hardLimitMillis(timeout)) {

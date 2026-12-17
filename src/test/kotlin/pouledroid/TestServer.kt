@@ -19,7 +19,12 @@ import pouledroid.server.startServer
 import io.ktor.client.engine.cio.CIO as ClientCIO
 
 /** What a tool answered. */
-class ToolAnswer(val text: String, val isError: Boolean, val hasImage: Boolean) {
+class ToolAnswer(
+    val text: String,
+    val isError: Boolean,
+    val hasImage: Boolean,
+    val structuredContent: JsonObject? = null,
+) {
     val json: JsonObject get() = Json.parseToJsonElement(text).jsonObject
 }
 
@@ -47,6 +52,7 @@ class TestClient private constructor(private val http: HttpClient, private val c
             result.content.filterIsInstance<TextContent>().joinToString("\n") { it.text },
             result.isError == true,
             result.content.any { it is ImageContent },
+            result.structuredContent,
         )
     }
 

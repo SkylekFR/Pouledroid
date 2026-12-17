@@ -25,6 +25,11 @@
 # Environment: POULEDROID_ZIP (a release zip URL or file, instead of the latest release)
 set -euo pipefail
 
+SCRIPT_SOURCE=${BASH_SOURCE[0]:-}
+SCRIPT_DIR="$(if [[ -n $SCRIPT_SOURCE && -f $SCRIPT_SOURCE ]]; then
+  cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd
+fi)"
+
 PROFILE=""; API=""; VARIANT=""; MEMORY=""; MAX=auto; WARM=1; PORT=8765; BIND=0.0.0.0
 KSM=0; SERVICE=1
 REPO="${POULEDROID_REPO:-https://github.com/SkylekFR/Pouledroid.git}"
@@ -101,6 +106,10 @@ die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "run as root (sudo)"
 [[ "$(uname -s)" == Linux ]] || die "Linux only"
+
+if [[ $SERVICE == 1 ]] && { systemctl is-active --quiet emupool.service || systemctl is-enabled --quiet emupool.service; }; then
+  die "legacy emupool.service is active or enabled; migrate its configuration, then run: systemctl disable --now emupool.service"
+fi
 
 case "$(uname -m)" in
   x86_64) ABI=x86_64;;
@@ -238,7 +247,6 @@ setini fastboot.forceColdBoot no
 
 # ---------------------------------------------------------------- 6. pouledroid itself
 say "Installing pouledroid"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 WORK=$(mktemp -d)
 if [[ -n ${POULEDROID_ZIP:-} && $ZIP != http* ]]; then
   cp "$ZIP" "$WORK/pouledroid.zip"     # an explicit zip file wins
@@ -247,6 +255,7 @@ elif [[ -z ${POULEDROID_ZIP:-} && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/build.grad
   (cd "$SCRIPT_DIR" && ./gradlew --quiet --no-daemon distZip)
   cp "$SCRIPT_DIR/build/distributions/pouledroid.zip" "$WORK/pouledroid.zip"
 elif ! curl -fsSL -o "$WORK/pouledroid.zip" "$ZIP"; then
+  [[ -z ${POULEDROID_ZIP:-} ]] || die "failed to download the requested POULEDROID_ZIP"
   # No release yet: build the latest code.
   git clone -q --depth 1 "$REPO" "$WORK/src"
   (cd "$WORK/src" && ./gradlew --quiet --no-daemon distZip)
@@ -267,7 +276,7 @@ if [[ ! -f $CONF ]]; then
   say "Writing $CONF"
   TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
   [[ $MAX == auto ]] && MAX_TOML='"auto"' || MAX_TOML=$MAX
-  cat > "$CONF" <<EOF
+  ( umask 077; cat > "$CONF" <<EOF
 # pouledroid configuration. Restart after changes: systemctl restart pouledroid
 host = "$BIND"
 port = $PORT
@@ -295,9 +304,10 @@ headless = true
 allow_shell = true
 screenshot_max_side = $SHOT
 EOF
+  )
 else
   # Keep the token and any edits; follow a new --profile or --memory.
-  setconf() { if conf_has "$1"; then sed -Ei "s|^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=.*|$1 = $2|" "$CONF"; else echo "$1 = $2" >> "$CONF"; fi; }
+  setconf() { if conf_has "$1"; then sed -Ei "s|^[[:space:]]*[\"']?$1[\"']?[[:space:]]*=.*|$1 = $2|" "$CONF"; else printf '\n%s = %s\n' "$1" "$2" >> "$CONF"; fi; }
   if [[ -n $PROFILE_GIVEN ]]; then
     setconf profile "\"$PROFILE\""; setconf avd_name "\"$AVD_NAME\""; setconf screenshot_max_side "$SHOT"
   fi

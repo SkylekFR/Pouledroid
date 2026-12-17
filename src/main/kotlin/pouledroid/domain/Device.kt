@@ -2,6 +2,29 @@ package pouledroid.domain
 
 import java.nio.file.Path
 
+/** Package names currently named by Android dumpsys window focus fields. */
+fun foregroundPackages(output: String): Set<String> {
+    val packagePattern = "[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+"
+    val componentPattern = Regex("""(?:^|[\s{=])($packagePattern)/[A-Za-z0-9_.$]+(?=[\s}]|$)""")
+
+    fun packageIn(line: String): String? =
+        componentPattern.find(line)?.groupValues?.get(1)
+
+    val currentLine = output.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.startsWith("mCurrentFocus=") }
+    if (currentLine != null) {
+        val current = packageIn(currentLine)
+        return if (current != null) setOf(current) else emptySet()
+    }
+
+    val focusedLine = output.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.startsWith("mFocusedApp=") }
+    val focused = focusedLine?.let(::packageIn)
+    return if (focused != null) setOf(focused) else emptySet()
+}
+
 /** Friendly key names accepted by press_key and journeys. */
 val KEYS = mapOf(
     "home" to "KEYCODE_HOME", "back" to "KEYCODE_BACK", "enter" to "KEYCODE_ENTER",

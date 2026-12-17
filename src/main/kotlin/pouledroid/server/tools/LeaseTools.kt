@@ -1,5 +1,8 @@
 package pouledroid.server.tools
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -24,29 +27,7 @@ fun ToolRegistry.leaseTools(app: AppContext) {
         string("label", default = ""),
         integer("wait_seconds", default = 180),
     ) { args ->
-        val session = app.sessions.open(args.string("label"), args.int("wait_seconds").toDouble())
-        val device = session.device
-        // Extra information only; null if the device cannot tell (or the lease ended meanwhile).
-        val details = try {
-            session.keepAlive {
-                val size = device.screenSize()
-                "${size.width}x${size.height}" to device.androidVersion()
-            }
-        } catch (e: PouledroidException) {
-            null
-        }
-        json(
-            buildJsonObject {
-                put("lease_id", session.leaseId)
-                put("serial", device.serial)
-                details?.let { (screen, sdk) ->
-                    put("screen", screen)
-                    put("android_sdk", sdk)
-                }
-                put("lease_ttl_seconds", app.config.leaseTtlSeconds)
-                put("note", "Call release_device(lease_id) when done.")
-            },
-        )
+        acquireDevice(app, args.string("label"), args.int("wait_seconds").toDouble())
     }
 
     tool(
@@ -67,5 +48,42 @@ fun ToolRegistry.leaseTools(app: AppContext) {
 
     tool("pool_status", "Show pool capacity, running emulators, who holds them and how many agents wait.") {
         json(Json.encodeToJsonElement(PoolStatus.serializer(), app.pool.status()))
+    }
+}
+
+internal suspend fun acquireDevice(app: AppContext, label: String, waitSeconds: Double): pouledroid.server.Reply {
+    val session = app.sessions.open(label, waitSeconds)
+    try {
+        val device = session.device
+        // Extra information only; null if the device cannot tell (or the lease ended meanwhile).
+        val details = try {
+            session.keepAlive {
+                val size = device.screenSize()
+                "${size.width}x${size.height}" to device.androidVersion()
+            }
+        } catch (e: PouledroidException) {
+            null
+        }
+        return json(
+            buildJsonObject {
+                put("lease_id", session.leaseId)
+                put("serial", device.serial)
+                details?.let { (screen, sdk) ->
+                    put("screen", screen)
+                    put("android_sdk", sdk)
+                }
+                put("lease_ttl_seconds", app.config.leaseTtlSeconds)
+                put("note", "Call release_device(lease_id) when done.")
+            },
+        )
+    } catch (cancelled: CancellationException) {
+        try {
+            withContext(NonCancellable) {
+                app.sessions.close(session.leaseId, reset = true)
+            }
+        } catch (cleanupFailure: Exception) {
+            cancelled.addSuppressed(cleanupFailure)
+        }
+        throw cancelled
     }
 }

@@ -85,11 +85,11 @@ class TestPlanRunner(
         if (names.isEmpty()) throw JourneyException("give at least one journey name")
         // An unknown name is a mistake in the request: fail fast, with the list of known journeys.
         names.firstOrNull { !store.exists(it) }?.let { store.get(it) } // throws "no journey named ..."
-        // A saved journey that does not load (a malformed YAML file) is one failed entry of the
+        // A saved journey that does not load or resolve its parameters is one failed entry of the
         // plan: the valid journeys still run, and the report (JUnit for CI) is still written.
         val journeys = names.map { name ->
             try {
-                Result.success(store.get(name))
+                Result.success(store.get(name).also { it.validatedSteps(params) })
             } catch (e: JourneyException) {
                 Result.failure(e)
             }

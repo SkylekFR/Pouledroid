@@ -150,7 +150,7 @@ private class Slot(val port: Int, var state: SlotState, var warm: Boolean = fals
     var leasesServed = 0
     /** Given back without a reset (`release_device(reset=false)`): the next agent sees the old state. */
     var dirty = false
-    /** While STOPPING: the lease it had, whose operations must be over before the port is reused. */
+    /** While RELEASING or STOPPING: the lease whose operations must finish before the port is reused. */
     var endedLease: Lease? = null
 }
 
@@ -243,15 +243,22 @@ class Pool(
      * on-demand ones, which all run in [scope]) stop their emulator instead of publishing it.
      */
     suspend fun close(): Unit = cleanup {
-        lock.withLock { closed = true }
+        val ending = lock.withLock {
+            closed = true
+            val ending = (leases.values + slots.values.mapNotNull { it.endedLease }).distinct()
+            leases.values.forEach { it.end(); leaseEnded(it.id) }
+            leases.clear()
+            ending
+        }
         signalChange()
         scope.cancel()
-        scope.coroutineContext[Job]?.join() // background boots and resets run their cleanup first
+        coroutineScope {
+            ending.map { async { it.stopOperations() } }.forEach { it.await() }
+            scope.coroutineContext[Job]?.join() // background boots and resets run their cleanup first
+        }
         val running = lock.withLock {
             val instances = slots.values.mapNotNull { it.instance }
             slots.clear()
-            leases.values.forEach { it.end() }
-            leases.clear()
             instances
         }
         // In parallel: each stop can take a while, and service managers give shutdown a deadline.
@@ -486,9 +493,15 @@ class Pool(
         slot.lease = null
         if (!lease.busy) return giveBack(slot, reset)
         slot.state = SlotState.RELEASING
+        slot.endedLease = lease
         scope.launch {
             lease.stopOperations()
-            lock.withLock { if (slots[slot.port] === slot && slot.state == SlotState.RELEASING) giveBack(slot, reset) }
+            lock.withLock {
+                if (slots[slot.port] === slot && slot.state == SlotState.RELEASING) {
+                    slot.endedLease = null
+                    giveBack(slot, reset)
+                }
+            }
         }
     }
 

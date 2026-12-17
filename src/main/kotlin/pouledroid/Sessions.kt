@@ -49,6 +49,11 @@ class DeviceSession(private val lease: Lease, val device: Device, context: StepC
      */
     override suspend fun <T> keepAlive(block: suspend () -> T): T = lease.keepAlive(block)
 
+    /** Runs device work without interleaving live steps or adding it to a recording. */
+    suspend fun <T> exclusive(block: suspend () -> T): T = keepAlive {
+        recordingLock.withLock { block() }
+    }
+
     /**
      * Runs a step now. When recording, keeps it (in its replayable form) once it succeeded.
      * [timeoutSeconds] overrides the step's timeout; when it is longer than the replay would wait,
@@ -56,15 +61,23 @@ class DeviceSession(private val lease: Lease, val device: Device, context: StepC
      */
     suspend fun perform(step: Step, timeoutSeconds: Double? = null) = keepAlive {
         recordingLock.withLock {
-            Actions.validate(step)
+            Actions.validate(step, timeoutOverride = timeoutSeconds)
             val keep = recording?.let { withLongerTimeout(recordable(step, device), timeoutSeconds) }
             executor.execute(step, timeoutSeconds)
             if (keep != null) recording?.steps?.add(keep)
         }
     }
 
-    private fun withLongerTimeout(step: Step, timeoutSeconds: Double?): Step =
-        if (timeoutSeconds != null && timeoutSeconds > executor.timeoutFor(step)) step + ("timeout" to timeoutSeconds) else step
+    private fun withLongerTimeout(step: Step, timeoutSeconds: Double?): Step {
+        if (timeoutSeconds == null) return step
+        val replayTimeout = try {
+            Actions.validate(step)
+            executor.timeoutFor(step)
+        } catch (_: JourneyException) {
+            return step + ("timeout" to timeoutSeconds)
+        }
+        return if (timeoutSeconds > replayTimeout) step + ("timeout" to timeoutSeconds) else step
+    }
 
     /**
      * Runs a raw shell command; recorded as a `shell` step when it succeeds, with its timeout

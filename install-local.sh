@@ -58,10 +58,15 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 case "$ZIP" in
-  http://*|https://*) curl -fsSL -o "$TMP/pouledroid.zip" "$ZIP" || rm -f "$TMP/pouledroid.zip" ;;
+  http://*|https://*)
+    if ! curl -fsSL -o "$TMP/pouledroid.zip" "$ZIP"; then
+      [ -z "${POULEDROID_ZIP:-}" ] || die "failed to download the requested POULEDROID_ZIP"
+      rm -f "$TMP/pouledroid.zip"
+    fi ;;
   *) cp "$ZIP" "$TMP/pouledroid.zip" ;;
 esac
 if [ ! -s "$TMP/pouledroid.zip" ]; then
+  [ -z "${POULEDROID_ZIP:-}" ] || die "the requested POULEDROID_ZIP is empty"
   say "No release to download yet: building from source (a few minutes)"
   curl -fsSL -o "$TMP/source.zip" "$SOURCE"
   unzip -q "$TMP/source.zip" -d "$TMP/source"
@@ -77,11 +82,20 @@ mkdir -p "$HOME_DIR"
 mv "$TMP/dist/pouledroid" "$APP_DIR"
 
 mkdir -p "$BIN_DIR"
+shell_literal() {
+  escaped=$(printf '%s.' "$1" | sed "s/'/'\\\\''/g")
+  printf "'%s'" "${escaped%.}"
+}
 cat > "$BIN_DIR/pouledroid" <<WRAPPER
 #!/bin/sh
 # Runs pouledroid with the Java found at install time (override with POULEDROID_JAVA_HOME).
-JAVA_HOME="\${POULEDROID_JAVA_HOME:-$JAVA}" exec "$APP_DIR/bin/pouledroid" "\$@"
+JAVA_HOME=\${POULEDROID_JAVA_HOME:-}
 WRAPPER
+printf '[ -n "$JAVA_HOME" ] || JAVA_HOME=' >> "$BIN_DIR/pouledroid"
+shell_literal "$JAVA" >> "$BIN_DIR/pouledroid"
+printf '\nexport JAVA_HOME\nexec ' >> "$BIN_DIR/pouledroid"
+shell_literal "$APP_DIR/bin/pouledroid" >> "$BIN_DIR/pouledroid"
+printf ' "$@"\n' >> "$BIN_DIR/pouledroid"
 chmod +x "$BIN_DIR/pouledroid"
 
 if [ "${POULEDROID_SKIP_SETUP:-0}" != 1 ]; then
