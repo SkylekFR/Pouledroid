@@ -1,0 +1,19 @@
+# Example journey. Save your own with the MCP tools (start_recording / stop_recording or
+# save_journey), or copy files like this one into the journeys folder
+# (~/.pouledroid/journeys by default, or `journeys_dir` in config.toml).
+name: login
+description: Sign in with an email account and open the settings screen
+params:
+  email: qa@example.com            # default; override with --param email=... or run params
+  password: not-a-real-password
+steps:
+  - launch: {package: com.example.app, clear_data: true}
+  - tap: {text: Accept, timeout: 3}  # cookie banner, only shown sometimes
+    optional: true
+  - type: {text: "{{email}}", into: {id: email}}
+  - type: {text: "{{password}}", into: {id: password}, submit: true}
+  - wait_for: {text: Welcome, timeout: 20}
+  - assert_not_visible: {text: Wrong password}
+  - scroll_to: {id: settings}
+  - tap: {id: settings, exact: true}
+  - assert_visible: {text: Account}

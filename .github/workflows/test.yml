@@ -1,0 +1,122 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - run: ./gradlew test distZip --no-daemon
+      - name: Test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.os }}
+          path: build/reports/tests/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pouledroid-zip-${{ matrix.os }}
+          path: build/distributions/pouledroid.zip
+      - name: shellcheck installers
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning install.sh install-local.sh
+
+  install-local:
+    # Runs the one-line local installers against the zip built by this commit.
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pouledroid-zip-${{ matrix.os }}
+          path: dist
+      - name: install-local.sh
+        if: runner.os != 'Windows'
+        env:
+          POULEDROID_ZIP: ${{ github.workspace }}/dist/pouledroid.zip
+          POULEDROID_SKIP_SETUP: "1"
+        run: |
+          sh install-local.sh
+          "$HOME/.local/bin/pouledroid" --version
+          out=$(POULEDROID_HOME="$RUNNER_TEMP/empty" "$HOME/.local/bin/pouledroid" doctor 2>&1 || true)
+          echo "$out"
+          echo "$out" | grep -q "pouledroid local"
+          tricky_java="$RUNNER_TEMP/java '\$(touch should-not-exist)\`echo no\`"
+          mkdir -p "$tricky_java/bin"
+          ln -s "$JAVA_HOME/bin/java" "$tricky_java/bin/java"
+          export JAVA_HOME="$tricky_java"
+          export POULEDROID_HOME="$RUNNER_TEMP/app '\$(touch should-not-exist)\`echo no\`"
+          export POULEDROID_BIN="$RUNNER_TEMP/test-bin"
+          sh install-local.sh
+          "$POULEDROID_BIN/pouledroid" --version
+          POULEDROID_JAVA_HOME="$tricky_java" "$POULEDROID_BIN/pouledroid" --version
+          test ! -e should-not-exist
+      - name: install-local.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          POULEDROID_ZIP: ${{ github.workspace }}\dist\pouledroid.zip
+          POULEDROID_SKIP_SETUP: "1"
+        run: |
+          ./install-local.ps1
+          $cmd = Join-Path $env:USERPROFILE ".pouledroid\bin\pouledroid.cmd"
+          & $cmd --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  homebrew:
+    # Installs this commit through the formula, as a user would from the tap.
+    needs: test
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pouledroid-zip-macos-latest
+          path: dist
+      - name: brew style
+        run: brew style Formula/pouledroid.rb
+      - name: Point the formula at this commit's zip
+        run: |
+          VERSION=$(sed -n 's/^version=//p' gradle.properties)
+          ZIP="$RUNNER_TEMP/pouledroid-$VERSION.zip"
+          cp dist/pouledroid.zip "$ZIP"
+          SHA=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+          sed -i '' -e "s|^  url \".*\"|  url \"file://$ZIP\"|" -e "s|^  sha256 \".*\"|  sha256 \"$SHA\"|" Formula/pouledroid.rb
+      - name: Install from a local tap
+        run: |
+          brew tap-new --no-git local/pouledroid
+          cp Formula/pouledroid.rb "$(brew --repository)/Library/Taps/local/homebrew-pouledroid/Formula/"
+          brew install --verbose local/pouledroid/pouledroid
+      - name: brew test
+        run: brew test --verbose local/pouledroid/pouledroid
+      - name: Installed command works
+        run: |
+          pouledroid --version
+          pouledroid client-config --help

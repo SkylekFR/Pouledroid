@@ -1,0 +1,45 @@
+name: release
+
+# Push a tag such as v0.3.0: this builds pouledroid.zip, creates the GitHub release with it, and
+# points the Homebrew formula at the release zip (url + sha256), committed to main.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the project version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION=$(sed -n 's/^version=//p' gradle.properties)
+          [ "$TAG" = "$VERSION" ] || { echo "tag v$TAG but gradle.properties says $VERSION"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: ./gradlew test distZip --no-daemon
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # pouledroid.zip serves the installers' releases/latest URL; the versioned copy serves Homebrew.
+          cp build/distributions/pouledroid.zip "build/distributions/pouledroid-$VERSION.zip"
+          gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag \
+            build/distributions/pouledroid.zip "build/distributions/pouledroid-$VERSION.zip"
+      - name: Point the formula at the release zip
+        run: |
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/pouledroid-$VERSION.zip"
+          SHA=$(sha256sum "build/distributions/pouledroid-$VERSION.zip" | cut -d' ' -f1)
+          git fetch origin main && git checkout main
+          sed -i -e "s|^  url \".*\"|  url \"$URL\"|" -e "s|^  sha256 \".*\"|  sha256 \"$SHA\"|" Formula/pouledroid.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Homebrew: pouledroid ${GITHUB_REF_NAME}" || echo "formula already up to date"
+          git push origin main
